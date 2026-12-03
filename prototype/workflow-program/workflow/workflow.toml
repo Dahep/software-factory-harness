@@ -1,0 +1,98 @@
+# Throwaway project workflow config (prototype for issue #17).
+# Codegen reads this file and emits workflow/Generated.roc + daemon graph metadata.
+
+schema_version = 1
+workflow_id = "default-loop"
+entry = "triage"
+
+[platform]
+name = "factory-roc-platform"
+version = "0.1.0-proto"
+sha256 = "sha256:prototype-local-zig-host"
+
+[mediated_caps]
+dispatch_agent = 5
+tracker_comment = 3
+push = 2
+open_or_update_pr = 2
+request_merge = 2
+tracker_create_issue = 1
+
+# --- Declared states (`work`, `wait`, `terminal`) and legal transitions (#12) ---
+
+[states.triage]
+kind = "work"
+group = "Triage"
+allowed = ["wait_triage", "failed"]
+
+[states.wait_triage]
+kind = "wait"
+group = "Triage"
+decision_schema = "TriageApproval"
+allowed = ["implement", "triage", "abandoned"]
+
+[states.implement]
+kind = "work"
+group = "Implement"
+allowed = ["gate", "failed"]
+
+[states.gate]
+kind = "work"
+group = "Implement"
+allowed = ["review", "rework"]
+
+[states.review]
+kind = "work"
+group = "Review"
+allowed = ["open_pr", "rework"]
+
+[states.open_pr]
+kind = "work"
+group = "PR"
+allowed = ["wait_pr", "rework"]
+
+[states.wait_pr]
+kind = "wait"
+group = "PR"
+events = ["pr_feedback", "base_moved", "checks_completed"]
+allowed = ["check_pr"]
+
+[states.check_pr]
+kind = "work"
+group = "PR"
+allowed = ["wait_merge", "wait_pr", "rework"]
+
+[states.rework]
+kind = "work"
+group = "Rework"
+allowed = ["gate", "failed"]
+
+[states.wait_merge]
+kind = "wait"
+group = "Merge"
+decision_schema = "MergeApproval"
+events = ["pr_feedback", "base_moved"]
+allowed = ["merge", "rework", "abandoned"]
+
+[states.merge]
+kind = "work"
+group = "Merge"
+allowed = ["merged", "rework", "wait_merge"]
+
+[states.merged]
+kind = "terminal"
+group = "Merge"
+disposition = "merged"
+tracker_effect = "close"
+
+[states.abandoned]
+kind = "terminal"
+group = "Terminal"
+disposition = "abandoned"
+tracker_effect = "leave_open"
+
+[states.failed]
+kind = "terminal"
+group = "Terminal"
+disposition = "failed"
+tracker_effect = "leave_open"

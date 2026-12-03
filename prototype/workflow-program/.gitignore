@@ -1,0 +1,7 @@
+platform/targets/x64musl/*.a
+platform/targets/x64musl/*.o
+workflow/default-loop
+workflow/default-loop-*
+*.bin
+*.stripped
+__pycache__/
