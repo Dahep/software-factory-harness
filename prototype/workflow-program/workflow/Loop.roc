@@ -75,11 +75,31 @@ Loop :: [].{
 			"gates_exit=${gates.exit_code.to_str()}\ndiff_exit=${diff_check.exit_code.to_str()}\n${gates.stdout}${gates.stderr}${diff_check.stdout}${diff_check.stderr}",
 		)?
 		if gates.exit_code == 0 and diff_check.exit_code == 0 {
+			# Visual proof capture when UI files changed: fail closed if screenshot capture fails.
+			visual_res = wd.run!("./capture-visual-proof.sh")?
+			if visual_res.exit_code != 0 {
+				return Ok(Rework({
+					issue: p.issue,
+					branch: p.branch,
+					spec_artifact: p.spec_artifact,
+					feedback: "phase2_visual_proof_failed: ${visual_res.stderr}",
+					round: p.round,
+					pr_number: p.pr_number,
+					wip: p.wip,
+				}))
+			}
+			visual_name = Str.trim(visual_res.stdout)
+			visual_artifact = if visual_name != "" {
+				wd.write_artifact!("phase2-visual-round-${p.round.to_str()}.png", visual_name)?
+			} else {
+				""
+			}
 			Ok(ArchCycle({
 				issue: p.issue,
 				branch: p.branch,
 				spec_artifact: p.spec_artifact,
 				proof_artifact: proof,
+				visual_artifact,
 				round: p.round,
 				pr_number: p.pr_number,
 				wip: p.wip,
@@ -116,6 +136,7 @@ Loop :: [].{
 					branch: p.branch,
 					spec_artifact: p.spec_artifact,
 					proof_artifact: p.proof_artifact,
+					visual_artifact: p.visual_artifact,
 					test_hash_before,
 					arch_summary: res.summary,
 					round: p.round,
@@ -173,6 +194,7 @@ Loop :: [].{
 				branch: p.branch,
 				spec_artifact: p.spec_artifact,
 				proof_artifact: p.proof_artifact,
+				visual_artifact: p.visual_artifact,
 				arch_summary: p.arch_summary,
 				round: p.round,
 				pr_number: p.pr_number,
@@ -241,6 +263,7 @@ Loop :: [].{
 				branch: p.branch,
 				spec_artifact: p.spec_artifact,
 				proof_artifact: p.proof_artifact,
+				visual_artifact: p.visual_artifact,
 				arch_summary: p.arch_summary,
 				review_ledger: ledger_artifact,
 				round: p.round,
@@ -294,11 +317,13 @@ Loop :: [].{
 
 		pushed = Mediated.push!({})?
 		# Real PR (draft=False, no WIP: prefix) following make-pr-easy-to-review template:
-		# Summary / Evidence / Merge Danger & Blast Radius
+		# Summary / Evidence (including visual screenshot attachments) / Merge Danger & Blast Radius
+		attachments = if p.visual_artifact != "" { [p.visual_artifact] } else { [] }
 		pr = Mediated.open_or_update_pr!({
 			title: "Fix issue #${p.issue}: verified implementation",
-			body: "## Summary\nFixes #${p.issue} at ${pushed.head_sha}.\n\n## Evidence\n- Proof: ${p.proof_artifact}\n- Architecture cycle: ${p.arch_summary}\n- Review ledger: ${p.review_ledger}\n\n## Merge Danger\n- Door: two-way\n- **Blast Radius:** scoped to issue #${p.issue} files; rollback via git revert.",
+			body: "## Summary\nFixes #${p.issue} at ${pushed.head_sha}.\n\n## Evidence\n- Proof: ${p.proof_artifact}\n- Visual proof: ${p.visual_artifact}\n- Architecture cycle: ${p.arch_summary}\n- Review ledger: ${p.review_ledger}\n\n## Merge Danger\n- Door: two-way\n- **Blast Radius:** scoped to issue #${p.issue} files; rollback via git revert.",
 			draft: False,
+			attachments,
 		})?
 		_ = Mediated.tracker_comment!({
 			body: "PR #${pr.pr_number} ready for CI/review at ${pushed.head_sha}.",
@@ -310,6 +335,7 @@ Loop :: [].{
 			branch: p.branch,
 			spec_artifact: p.spec_artifact,
 			proof_artifact: p.proof_artifact,
+			visual_artifact: p.visual_artifact,
 			arch_summary: p.arch_summary,
 			review_ledger: p.review_ledger,
 			pr_number: pr.pr_number,
@@ -329,6 +355,7 @@ Loop :: [].{
 				title: "WIP: Fix issue #${p.issue}: addressing pushback",
 				body: "Converted to WIP draft while resolving PR feedback: ${status.new_feedback}",
 				draft: True,
+				attachments: [],
 			})?
 			Ok(Rework({
 				issue: p.issue,
@@ -355,6 +382,7 @@ Loop :: [].{
 				branch: p.branch,
 				spec_artifact: p.spec_artifact,
 				proof_artifact: p.proof_artifact,
+				visual_artifact: p.visual_artifact,
 				arch_summary: p.arch_summary,
 				review_ledger: p.review_ledger,
 				pr_number: p.pr_number,
@@ -418,6 +446,7 @@ Loop :: [].{
 					title: "WIP: Fix issue #${p.issue}: stale approval recovery",
 					body: "Converted to WIP draft after stale approval: ${reason}",
 					draft: True,
+					attachments: [],
 				})?
 				Ok(Rework({
 					issue: p.issue,

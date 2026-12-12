@@ -79,11 +79,12 @@ Mediated :: [].{
 		})
 	}
 
-	# 3. openOrUpdatePR (AtLeastOncePerRetry; draft=true supports WIP-on-pushback safety override)
-	open_or_update_pr! : { title : Str, body : Str, draft : Bool } => Try(PrReceipt, OpErr)
+	# 3. openOrUpdatePR (AtLeastOncePerRetry; draft=true supports WIP-on-pushback, attachments uploads Task visual-proof artifacts host-side)
+	open_or_update_pr! : { title : Str, body : Str, draft : Bool, attachments : List(Str) } => Try(PrReceipt, OpErr)
 	open_or_update_pr! = |req| {
 		draft_s = if req.draft { "true" } else { "false" }
-		params = "{\"title\":${json_str(req.title)},\"body\":${json_str(req.body)},\"draft\":${draft_s}}"
+		att_items = Str.join_with(List.map(req.attachments, json_str), ",")
+		params = "{\"title\":${json_str(req.title)},\"body\":${json_str(req.body)},\"draft\":${draft_s},\"attachments\":[${att_items}]}"
 		resp = call_rpc!("openOrUpdatePR", params)?
 		Ok({
 			pr_number: extract_field(resp, "pr_number"),

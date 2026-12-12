@@ -10,12 +10,12 @@ Generated :: [].{
 	WaitTriagePayload : { issue : Str, decision_artifact : Str }
 	ImplementPayload : { issue : Str, branch : Str, spec_artifact : Str }
 	ProvePayload : { issue : Str, branch : Str, spec_artifact : Str, round : U64, pr_number : Str, wip : Bool }
-	ArchCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, round : U64, pr_number : Str, wip : Bool }
-	ArchVerifyPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, test_hash_before : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
-	ReviewCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
-	SyncAndOpenPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, round : U64, pr_number : Str, wip : Bool }
-	WaitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
-	BabysitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
+	ArchCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, round : U64, pr_number : Str, wip : Bool }
+	ArchVerifyPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, test_hash_before : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
+	ReviewCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
+	SyncAndOpenPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, arch_summary : Str, review_ledger : Str, round : U64, pr_number : Str, wip : Bool }
+	WaitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
+	BabysitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, visual_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
 	ReworkPayload : { issue : Str, branch : Str, spec_artifact : Str, feedback : Str, round : U64, pr_number : Str, wip : Bool }
 	WaitMergePayload : { issue : Str, branch : Str, spec_artifact : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
 	MergePayload : { issue : Str, branch : Str, spec_artifact : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
@@ -85,6 +85,7 @@ Generated :: [].{
 		branch = field(raw, "branch")
 		spec_artifact = field(raw, "spec_artifact")
 		proof_artifact = field(raw, "proof_artifact")
+		visual_artifact = field(raw, "visual_artifact")
 		arch_summary = field(raw, "arch_summary")
 		review_ledger = field(raw, "review_ledger")
 		pr_number = field(raw, "pr_number")
@@ -99,13 +100,14 @@ Generated :: [].{
 			"prove" =>
 				Ok(Prove({ issue, branch, spec_artifact, round, pr_number, wip }))
 			"arch_cycle" =>
-				Ok(ArchCycle({ issue, branch, spec_artifact, proof_artifact, round, pr_number, wip }))
+				Ok(ArchCycle({ issue, branch, spec_artifact, proof_artifact, visual_artifact, round, pr_number, wip }))
 			"arch_verify" =>
 				Ok(ArchVerify({
 					issue,
 					branch,
 					spec_artifact,
 					proof_artifact,
+					visual_artifact,
 					test_hash_before: field(raw, "test_hash_before"),
 					arch_summary,
 					round,
@@ -113,11 +115,11 @@ Generated :: [].{
 					wip,
 				}))
 			"review_cycle" =>
-				Ok(ReviewCycle({ issue, branch, spec_artifact, proof_artifact, arch_summary, round, pr_number, wip }))
+				Ok(ReviewCycle({ issue, branch, spec_artifact, proof_artifact, visual_artifact, arch_summary, round, pr_number, wip }))
 			"sync_and_open_pr" =>
-				Ok(SyncAndOpenPr({ issue, branch, spec_artifact, proof_artifact, arch_summary, review_ledger, round, pr_number, wip }))
+				Ok(SyncAndOpenPr({ issue, branch, spec_artifact, proof_artifact, visual_artifact, arch_summary, review_ledger, round, pr_number, wip }))
 			"babysit_pr" =>
-				Ok(BabysitPr({ issue, branch, spec_artifact, proof_artifact, arch_summary, review_ledger, pr_number, feedback_digest, round }))
+				Ok(BabysitPr({ issue, branch, spec_artifact, proof_artifact, visual_artifact, arch_summary, review_ledger, pr_number, feedback_digest, round }))
 			"rework" =>
 				Ok(Rework({ issue, branch, spec_artifact, feedback: field(raw, "feedback"), round, pr_number, wip }))
 			"merge" =>
@@ -143,17 +145,17 @@ Generated :: [].{
 			Prove(p) =>
 				"{\"state\":\"prove\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			ArchCycle(p) =>
-				"{\"state\":\"arch_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+				"{\"state\":\"arch_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			ArchVerify(p) =>
-				"{\"state\":\"arch_verify\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"test_hash_before\":${js(p.test_hash_before)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+				"{\"state\":\"arch_verify\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"test_hash_before\":${js(p.test_hash_before)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			ReviewCycle(p) =>
-				"{\"state\":\"review_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+				"{\"state\":\"review_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			SyncAndOpenPr(p) =>
-				"{\"state\":\"sync_and_open_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+				"{\"state\":\"sync_and_open_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			WaitPr(p) =>
-				"{\"state\":\"wait_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
+				"{\"state\":\"wait_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
 			BabysitPr(p) =>
-				"{\"state\":\"babysit_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
+				"{\"state\":\"babysit_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"visual_artifact\":${js(p.visual_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
 			Rework(p) =>
 				"{\"state\":\"rework\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"feedback\":${js(p.feedback)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			WaitMerge(p) =>

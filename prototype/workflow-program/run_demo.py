@@ -121,6 +121,7 @@ class MockDaemon:
         self.pr_number = "42"
         self.pr_draft = False
         self.pr_title = ""
+        self.pr_attachments = []
         self.feedback_digest = "fb-0"
         self.pending_pr_feedback = ""
         self.checks_green = True
@@ -170,6 +171,11 @@ class MockDaemon:
         if method == "openOrUpdatePR":
             self.pr_draft = bool(params.get("draft", False))
             self.pr_title = params.get("title", "")
+            self.pr_attachments = list(params.get("attachments", []))
+            # Host-side verification: every attachment must live inside the Task's artifacts dir
+            for att in self.pr_attachments:
+                if not str(Path(att).resolve()).startswith(str(self.artifacts_dir.resolve())):
+                    return {"error": {"code": "task_mismatch", "message": f"attachment outside artifacts dir: {att}"}}
             return {
                 "pr_number": self.pr_number,
                 "pr_url": f"https://github.com/example/repo/pull/{self.pr_number}",
@@ -273,7 +279,7 @@ class MockDaemon:
             if m == "dispatchAgent":
                 extra = f" seat={params.get('roster_entry')}"
             elif m == "openOrUpdatePR":
-                extra = f" draft={params.get('draft')} title={params.get('title')!r}"
+                extra = f" draft={params.get('draft')} attachments={len(params.get('attachments', []))} title={params.get('title')!r}"
             tag = f"ERR:{res['error']['code']}" if "error" in res else "OK"
             print(f"         fd3 {m:<18} key={idem:<34} -> {tag}{extra}")
         return out
@@ -358,6 +364,7 @@ def main() -> None:
         make_exec(repo / "hash-tests.sh", "#!/bin/sh\nsha256sum test_suite.txt | cut -d' ' -f1\n")
         # > 300 lines triggers deterministic runner-contrast structure axis in Phase 4!
         make_exec(repo / "diff-added-lines.sh", "#!/bin/sh\necho 340\n")
+        make_exec(repo / "capture-visual-proof.sh", "#!/bin/sh\necho 'PNG-SIMULATED-SCREENSHOT-BYTES'\nexit 0\n")
         make_exec(repo / "sync-base.sh", "#!/bin/sh\nexit 0\n")
         make_exec(repo / "check-secrets.sh", "#!/bin/sh\nexit 0\n")
 
@@ -375,7 +382,8 @@ def main() -> None:
         while s["state"] != "wait_pr":
             s = daemon.invoke(s)
         assert daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:")
-        print(f"         (parked in wait_pr; PR #{s['pr_number']} ready, draft={daemon.pr_draft}, digest={s['feedback_digest']})")
+        assert len(daemon.pr_attachments) == 1 and daemon.pr_attachments[0].endswith(".png"), "Visual proof attachment missing!"
+        print(f"         (parked in wait_pr; PR #{s['pr_number']} ready, draft={daemon.pr_draft}, attachments={daemon.pr_attachments}, digest={s['feedback_digest']})")
 
         # Phase 6: Human pushback arrives -> BabysitPr MUST immediately flip PR to draft=True + WIP: BEFORE Rework!
         daemon.feedback_digest = "fb-1"
