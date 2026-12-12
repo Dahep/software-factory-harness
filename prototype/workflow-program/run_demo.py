@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """
-Throwaway prototype driver for Factory's default Loop in Roc 0.1.0-RC2 on a custom Zig platform (#17).
+Throwaway prototype driver for Factory's deterministic `deliver` Default Loop in Roc 0.1.0-RC2
+on a custom Zig platform (#17).
 
 Proves end-to-end, strictly offline:
   1. Compiles platform/host.zig -> libhost.a (x86_64-linux-musl) with Zig.
   2. Compiles workflow/main.roc -> static-PIE ELF with `roc build --no-cache --opt=speed`.
   3. Runs a mock Go-daemon simulator speaking 4-byte big-endian length-prefixed JSON-RPC 2.0
      over a real inherited bidirectional Unix socketpair on fd 3.
-  4. Proves FD_CLOEXEC: the repo's `./run-tests.sh` subprocess checks `/proc/self/fd/3` and fails
-     if fd 3 leaked.
-  5. Walks a Task through the full Loop:
-       Triage -> WaitTriage (Owner approves) -> Implement -> Gate (fails!) -> Rework ->
-       Gate (passes!) -> Review -> OpenPr -> WaitPr (PR comment arrives!) -> CheckPr ->
-       Rework -> Gate -> Review -> OpenPr -> WaitPr (checks green, clean) -> CheckPr ->
-       WaitMerge (Owner approves) -> Merge (stale_approval -> Rework? or clean merge!) -> Merged.
-  6. Runs two negative compile-gate checks via `roc check`: missing handler + undeclared target.
+  4. Proves FD_CLOEXEC: `./run-gates.sh` fails if `/proc/self/fd/3` exists in child processes.
+  5. Walks a Task through all 6 `deliver` phases + Triage + Merge:
+       Triage -> WaitTriage (Owner approves)
+       -> Phase 1 Implement
+       -> Phase 2 Prove (fails!) -> Rework -> Prove (passes!)
+       -> Phase 3 ArchCycle (fresh context) -> ArchVerify (test-hash lock + re-gate)
+       -> Phase 4 ReviewCycle (diff+spec assert, >300-line runner-contrast, SHOULD -> Rework -> re-prove -> clean)
+       -> Phase 5 SyncAndOpenPr (sync-base, secret scan, push, real PR Summary/Evidence/Merge Danger)
+       -> Phase 6 WaitPr -> BabysitPr (human pushback -> IMMEDIATE WIP+draft PR -> Rework -> ... -> ready PR -> WaitMerge)
+       -> Merge (stale_approval -> WIP+Rework; live approval -> squash merge -> Merged).
+  6. Runs three negative compile checks via `roc check`:
+       A) Missing handler branch (`ArchVerify`)
+       B) Trying to skip Phase 3 (`Prove` -> `ReviewCycle`)
+       C) Trying to auto-merge (`BabysitPr` -> `Merge`)
 """
 
 import json
@@ -56,7 +63,6 @@ def find_roc() -> str:
 
 
 def build(roc: str) -> dict:
-    # 1. Build Zig libhost.a
     t0 = time.perf_counter()
     subprocess.run(
         [
@@ -75,7 +81,6 @@ def build(roc: str) -> dict:
     )
     zig_ms = (time.perf_counter() - t0) * 1000
 
-    # 2. Build Roc workflow binary strictly offline (no remote packages)
     t0 = time.perf_counter()
     subprocess.run(
         [roc, "build", "--no-cache", "--opt=speed", f"--output={BIN}", "main.roc"],
@@ -107,19 +112,22 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class MockDaemon:
-    """Simulates Factory's Go daemon: owns worktree, artifacts, fd 3 RPC, and wait states."""
+    """Simulates Factory's Go daemon: owns worktree, artifacts, fd 3 RPC, PR state, and wait states."""
 
     def __init__(self, repo_dir: Path, artifacts_dir: Path):
         self.repo_dir = repo_dir
         self.artifacts_dir = artifacts_dir
         self.head_sha = "111aaaa"
         self.pr_number = "42"
+        self.pr_draft = False
+        self.pr_title = ""
         self.feedback_digest = "fb-0"
         self.pending_pr_feedback = ""
         self.checks_green = True
         self.has_conflicts = False
         self.owner_approved_sha = ""
         self.owner_approved_feedback = ""
+        self.review_round = 0
         self.activation_seq = 0
         self.rpc_log = []
 
@@ -134,23 +142,34 @@ class MockDaemon:
             prompt = params["prompt"]
             if seat == "triager":
                 p = self.artifacts_dir / "triage-decision.json"
-                p.write_text('{"acceptance_criteria":["tests pass","fd 3 cloexec holds"]}\n')
-                return {"status": "completed", "summary": "triaged", "artifact_path": str(p), "transcript_ref": "tx-1"}
-            if seat == "implementer":
-                # First implement leaves tests failing; rework fixes tests_pass.flag
-                if "Address feedback" in prompt:
+                p.write_text('{"acceptance_criteria":["tests pass","fd 3 cloexec holds","no auto-merge"]}\n')
+                return {"status": "completed", "summary": "triaged", "artifact_path": str(p), "transcript_ref": "tx-triage"}
+            if seat == "runner-worker":
+                if "Rework #" in prompt:
                     (self.repo_dir / "tests_pass.flag").write_text("fixed\n")
-                    self.head_sha = "222bbbb" if self.head_sha == "111aaaa" else "333cccc"
-                    return {"status": "completed", "summary": "addressed feedback", "artifact_path": "", "transcript_ref": "tx-rework"}
-                return {"status": "completed", "summary": "initial impl", "artifact_path": "", "transcript_ref": "tx-impl"}
-            if seat.startswith("reviewer-"):
-                return {"status": "completed", "summary": "APPROVE", "artifact_path": "", "transcript_ref": f"tx-{seat}"}
+                    self.head_sha = f"sha-{self.activation_seq}"
+                    return {"status": "completed", "summary": "reworked", "artifact_path": "", "transcript_ref": f"tx-rework-{self.activation_seq}"}
+                return {"status": "completed", "summary": "phase1 tdd impl", "artifact_path": "", "transcript_ref": "tx-impl"}
+            if seat == "arch-refactorer":
+                # Behavior-preserving refactor: does NOT touch test_suite.txt (passes test lock)
+                return {"status": "completed", "summary": "refactored(+12/-28,aligned-glossary)", "artifact_path": "", "transcript_ref": f"tx-arch-{self.activation_seq}"}
+            if seat == "diff-reviewer":
+                self.review_round += 1
+                if self.review_round == 1:
+                    return {"status": "completed", "summary": "SHOULD(R1:check-nil-guard)", "artifact_path": "", "transcript_ref": "tx-sec-1"}
+                return {"status": "completed", "summary": "OK(0-blockers,0-shoulds,1-nit)", "artifact_path": "", "transcript_ref": f"tx-sec-{self.review_round}"}
+            if seat == "runner-review":
+                return {"status": "completed", "summary": "OK(spec-faithful)", "artifact_path": "", "transcript_ref": f"tx-spec-{self.review_round}"}
+            if seat == "runner-contrast":
+                return {"status": "completed", "summary": "OK(net=-16-lines)", "artifact_path": "", "transcript_ref": f"tx-struct-{self.review_round}"}
             return {"status": "refused", "summary": "unknown seat", "artifact_path": "", "transcript_ref": ""}
 
         if method == "push":
             return {"branch": "factory/issue-101", "head_sha": self.head_sha}
 
         if method == "openOrUpdatePR":
+            self.pr_draft = bool(params.get("draft", False))
+            self.pr_title = params.get("title", "")
             return {
                 "pr_number": self.pr_number,
                 "pr_url": f"https://github.com/example/repo/pull/{self.pr_number}",
@@ -205,7 +224,7 @@ class MockDaemon:
                     body = recv_exact(parent_sock, length)
                     req = json.loads(body.decode("utf-8"))
                     res = self.handle_rpc(req)
-                    rpc_calls_this_act.append((req["method"], req.get("idempotency_key"), res))
+                    rpc_calls_this_act.append((req["method"], req.get("idempotency_key"), req.get("params", {}), res))
                     if "error" in res:
                         resp_obj = {"jsonrpc": "2.0", "id": req["id"], "error": res["error"]}
                     else:
@@ -248,11 +267,21 @@ class MockDaemon:
             )
 
         out = json.loads(proc.stdout.decode("utf-8").strip())
-        print(f"[{act_id}] {state_dict['state']:<10} -> {out['state']:<11} ({ms:.1f} ms)  rpcs={[m for m,_,_ in rpc_calls_this_act]}")
-        for m, idem, res in rpc_calls_this_act:
+        print(f"[{act_id:>6}] {state_dict['state']:<16} -> {out['state']:<16} ({ms:4.1f} ms)")
+        for m, idem, params, res in rpc_calls_this_act:
+            extra = ""
+            if m == "dispatchAgent":
+                extra = f" seat={params.get('roster_entry')}"
+            elif m == "openOrUpdatePR":
+                extra = f" draft={params.get('draft')} title={params.get('title')!r}"
             tag = f"ERR:{res['error']['code']}" if "error" in res else "OK"
-            print(f"    fd3 RPC  {m:<18} key={idem:<34} -> {tag}")
+            print(f"         fd3 {m:<18} key={idem:<34} -> {tag}{extra}")
         return out
+
+
+def make_exec(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(0o755)
 
 
 def run_negative_compile_checks(roc: str) -> None:
@@ -262,31 +291,39 @@ def run_negative_compile_checks(roc: str) -> None:
     main_orig = main_p.read_text()
     loop_orig = loop_p.read_text()
     try:
-        # Check A: remove Merge branch from dispatch!
+        # A) Delete ArchVerify handler branch -> non exhaustive match
         broken_main = main_orig.replace(
-            """\t\tMerge(p) =>
-\t\t\tmatch Loop.on_merge!(p, wd)? {
-\t\t\t\tMerged(x) => Ok(Merged(x))
+            """\t\tArchVerify(p) =>
+\t\t\tmatch Loop.on_arch_verify!(p, wd)? {
+\t\t\t\tReviewCycle(x) => Ok(ReviewCycle(x))
 \t\t\t\tRework(x) => Ok(Rework(x))
-\t\t\t\tWaitMerge(x) => Ok(WaitMerge(x))
 \t\t\t}""",
             "",
         )
         main_p.write_text(broken_main)
         r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
-        print(f"A) Missing handler branch -> exit={r.returncode}")
-        print("\n".join((r.stdout + r.stderr).splitlines()[:14]))
+        print(f"A) Missing handler branch (ArchVerify) -> exit={r.returncode}")
+        print("\n".join((r.stdout + r.stderr).splitlines()[:12]))
         main_p.write_text(main_orig)
 
-        # Check B: make on_implement! return undeclared target Merged(...)
+        # B) Try to skip Phase 3: Prove returning ReviewCycle directly
         broken_loop = loop_orig.replace(
-            "Completed => Ok(Gate({ issue: p.issue, branch: p.branch, round: 1 }))",
-            'Completed => Ok(Merged({ issue: p.issue, pr_number: "0", merged_sha: "illegal" }))',
+            "Ok(ArchCycle({",
+            "Ok(ReviewCycle({ arch_summary: \"skipped\",",
+            1,
         )
         loop_p.write_text(broken_loop)
         r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
-        print(f"\nB) Undeclared target (Implement -> Merged) -> exit={r.returncode}")
-        print("\n".join((r.stdout + r.stderr).splitlines()[:14]))
+        print(f"\nB) Skipping Phase 3 (Prove -> ReviewCycle) -> exit={r.returncode}")
+        print("\n".join((r.stdout + r.stderr).splitlines()[:10]))
+        loop_p.write_text(loop_orig)
+
+        # C) Try to auto-merge: BabysitPr returning Merge directly instead of WaitMerge
+        broken_loop = loop_orig.replace("Ok(WaitMerge({", "Ok(Merge({", 1)
+        loop_p.write_text(broken_loop)
+        r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
+        print(f"\nC) Auto-merge bypass (BabysitPr -> Merge) -> exit={r.returncode}")
+        print("\n".join((r.stdout + r.stderr).splitlines()[:10]))
     finally:
         main_p.write_text(main_orig)
         loop_p.write_text(loop_orig)
@@ -294,7 +331,7 @@ def run_negative_compile_checks(roc: str) -> None:
 
 def main() -> None:
     roc = find_roc()
-    print("=== Building custom Zig Factory platform + Roc default Loop (offline) ===")
+    print("=== Building custom Zig Factory platform + deterministic `deliver` Loop (offline) ===")
     metrics = build(roc)
     print(
         f"zig_build={metrics['zig_ms']}ms  libhost.a={metrics['libhost_bytes']//1024}KiB  "
@@ -302,72 +339,76 @@ def main() -> None:
         f"elf={metrics['bin_bytes']//1024}KiB (stripped={metrics['stripped_bytes']//1024}KiB)"
     )
 
-    with tempfile.TemporaryDirectory(prefix="factory-proto-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="factory-deliver-") as tmp:
         repo = Path(tmp) / "repo"
         artifacts = Path(tmp) / "artifacts"
         repo.mkdir()
         artifacts.mkdir()
+        (repo / "test_suite.txt").write_text("assert(result == 42)\n")
 
-        # Repo test script: explicitly verifies fd 3 did NOT leak (FD_CLOEXEC), then checks tests_pass.flag
-        test_script = repo / "run-tests.sh"
-        test_script.write_text(
+        # Deterministic repo gate scripts (all run with FD_CLOEXEC on fd 3)
+        make_exec(
+            repo / "run-gates.sh",
             "#!/bin/sh\n"
-            "if [ -e /proc/self/fd/3 ]; then\n"
-            "  echo 'SECURITY_FAIL: fd 3 leaked into child process!' >&2\n"
-            "  exit 99\n"
-            "fi\n"
-            "if [ -f tests_pass.flag ]; then\n"
-            "  echo 'ALL TESTS PASSED (fd 3 closed)'\n"
-            "  exit 0\n"
-            "fi\n"
-            "echo 'unit test failed: missing tests_pass.flag' >&2\n"
-            "exit 1\n"
+            "if [ -e /proc/self/fd/3 ]; then echo 'SECURITY_FAIL: fd 3 leaked!' >&2; exit 99; fi\n"
+            "if [ -f tests_pass.flag ]; then echo 'tests+lint+typecheck PASS (fd 3 closed)'; exit 0; fi\n"
+            "echo 'unit test failed: missing tests_pass.flag' >&2; exit 1\n",
         )
-        test_script.chmod(0o755)
+        make_exec(repo / "check-diff.sh", "#!/bin/sh\necho 'diff --git a/app.go b/app.go'\nexit 0\n")
+        make_exec(repo / "hash-tests.sh", "#!/bin/sh\nsha256sum test_suite.txt | cut -d' ' -f1\n")
+        # > 300 lines triggers deterministic runner-contrast structure axis in Phase 4!
+        make_exec(repo / "diff-added-lines.sh", "#!/bin/sh\necho 340\n")
+        make_exec(repo / "sync-base.sh", "#!/bin/sh\nexit 0\n")
+        make_exec(repo / "check-secrets.sh", "#!/bin/sh\nexit 0\n")
 
         daemon = MockDaemon(repo, artifacts)
-        print("\n=== Running end-to-end Default Loop over inherited fd 3 ===")
+        print("\n=== Running full 6-phase deterministic `deliver` Loop over inherited fd 3 ===")
 
-        # 1. Triage -> WaitTriage
+        # 0. Triage -> WaitTriage
         s = daemon.invoke({"state": "triage", "issue": "101", "attempt": "1"})
         assert s["state"] == "wait_triage"
-        print(f"    (parked in wait_triage; channel closed; Owner approves {s['decision_artifact']})")
+        print(f"         (parked in wait_triage; channel closed; Owner approves {s['decision_artifact']})")
 
-        # 2. Owner approves -> Implement -> Gate -> Rework (tests fail!) -> Gate (tests pass!) -> Review -> OpenPr -> WaitPr
-        s = {"state": "implement", "issue": "101", "branch": "factory/issue-101", "plan_artifact": s["decision_artifact"]}
+        # Phases 1 -> 2 (fails) -> Rework -> 2 (passes) -> 3a ArchCycle -> 3b ArchVerify ->
+        # 4 ReviewCycle (SHOULD R1 + runner-contrast!) -> Rework -> 2 -> 3a -> 3b -> 4 (clean) -> 5 SyncAndOpenPr -> WaitPr
+        s = {"state": "implement", "issue": "101", "branch": "factory/issue-101", "spec_artifact": s["decision_artifact"]}
         while s["state"] != "wait_pr":
             s = daemon.invoke(s)
-        print(f"    (parked in wait_pr; channel closed; PR #{s['pr_number']}, digest={s['feedback_digest']})")
+        assert daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:")
+        print(f"         (parked in wait_pr; PR #{s['pr_number']} ready, draft={daemon.pr_draft}, digest={s['feedback_digest']})")
 
-        # 3. Human leaves PR review comment -> wakes CheckPr -> routes to Rework -> Gate -> Review -> OpenPr -> WaitPr
+        # Phase 6: Human pushback arrives -> BabysitPr MUST immediately flip PR to draft=True + WIP: BEFORE Rework!
         daemon.feedback_digest = "fb-1"
-        daemon.pending_pr_feedback = "please add doc comment"
-        s = daemon.invoke({**s, "state": "check_pr"}, cause="event:pr_feedback")
+        daemon.pending_pr_feedback = "drop the unused helper"
+        s = daemon.invoke({**s, "state": "babysit_pr"}, cause="event:pr_feedback")
         assert s["state"] == "rework"
-        daemon.pending_pr_feedback = ""  # addressed on next push
+        assert daemon.pr_draft is True and daemon.pr_title.startswith("WIP:"), "WIP-on-pushback safety override violated!"
+        print(f"         (WIP-on-pushback verified: draft={daemon.pr_draft}, title={daemon.pr_title!r})")
+
+        # Rework -> Prove -> ArchCycle -> ArchVerify -> ReviewCycle -> SyncAndOpenPr (un-WIPs & marks ready!) -> WaitPr
+        daemon.pending_pr_feedback = ""
         while s["state"] != "wait_pr":
             s = daemon.invoke(s)
+        assert daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:"), "PR was not restored to ready!"
 
-        # 4. Checks green, no new feedback -> CheckPr -> WaitMerge
-        s = daemon.invoke({**s, "state": "check_pr"}, cause="event:checks_completed")
+        # Phase 6: CI green, clean -> BabysitPr -> WaitMerge (never auto-merges!)
+        s = daemon.invoke({**s, "state": "babysit_pr"}, cause="event:checks_completed")
         assert s["state"] == "wait_merge"
-        print(f"    (parked in wait_merge; channel closed; head={s['head_sha']} digest={s['feedback_digest']})")
+        print(f"         (parked in wait_merge; head={s['head_sha']} digest={s['feedback_digest']})")
 
-        # 5. Demonstrate stale-approval refusal before clean approval:
-        print("    (Owner approved stale head; testing host-side stale_approval refusal...)")
+        # Stale-approval check -> flips back to WIP+draft and routes to Rework
         daemon.owner_approved_sha = "000stale"
         daemon.owner_approved_feedback = s["feedback_digest"]
         refused = daemon.invoke({**s, "state": "merge"}, cause="decision:approve")
-        assert refused["state"] == "rework" and "stale_approval" in refused["feedback"]
+        assert refused["state"] == "rework" and daemon.pr_draft is True
 
-        # 6. Now Owner approves exact live head_sha + feedback_digest -> Merge -> Merged!
-        print("    (Owner approves live head_sha + feedback_digest -> clean squash merge)")
+        # Live Owner approval -> Merge -> trackerTransition -> Merged
         daemon.owner_approved_sha = s["head_sha"]
         daemon.owner_approved_feedback = s["feedback_digest"]
         final = daemon.invoke({**s, "state": "merge"}, cause="decision:approve")
         assert final["state"] == "merged"
 
-        print(f"\n=== Loop completed: {final} ===")
+        print(f"\n=== Deliver Loop completed: {final} ===")
         print("Artifacts written outside git worktree:", sorted(p.name for p in artifacts.iterdir()))
 
     run_negative_compile_checks(roc)

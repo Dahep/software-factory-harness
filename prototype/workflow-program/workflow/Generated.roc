@@ -1,37 +1,39 @@
 ## GENERATED from workflow.toml (illustrative prototype output for #17).
-## Defines:
-## - Immutable references-only per-state payload records (#12)
-## - `WorkState` (only `work` states have handlers)
-## - Per-state structural tag union `Next*` return types (undeclared targets fail compile)
-## - Activation envelope + stdin/stdout wire codec
+## Encodes the `deliver` skill's 6 phases + Triage + Merge as compiler-checked states.
+## Returning any undeclared target state (e.g. Implement skipping Prove, Prove skipping ArchCycle,
+## or BabysitPr jumping straight to Merge) is a hard compile error in Roc.
 
 Generated :: [].{
-	# --- Per-state payloads (identifiers, digests, artifact paths, feedback only) ---
+	# --- Per-state immutable references-only payloads (#12) ---
 
 	TriagePayload : { issue : Str, attempt : U64 }
 	WaitTriagePayload : { issue : Str, decision_artifact : Str }
-	ImplementPayload : { issue : Str, branch : Str, plan_artifact : Str }
-	GatePayload : { issue : Str, branch : Str, round : U64 }
-	ReviewPayload : { issue : Str, branch : Str, gate_artifact : Str, round : U64 }
-	OpenPrPayload : { issue : Str, branch : Str, review_artifact : Str, round : U64 }
-	WaitPrPayload : { issue : Str, branch : Str, pr_number : Str, feedback_digest : Str, round : U64 }
-	CheckPrPayload : { issue : Str, branch : Str, pr_number : Str, feedback_digest : Str, round : U64 }
-	ReworkPayload : { issue : Str, branch : Str, feedback : Str, round : U64 }
-	WaitMergePayload : { issue : Str, branch : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
-	MergePayload : { issue : Str, branch : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
+	ImplementPayload : { issue : Str, branch : Str, spec_artifact : Str }
+	ProvePayload : { issue : Str, branch : Str, spec_artifact : Str, round : U64, pr_number : Str, wip : Bool }
+	ArchCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, round : U64, pr_number : Str, wip : Bool }
+	ArchVerifyPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, test_hash_before : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
+	ReviewCyclePayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, round : U64, pr_number : Str, wip : Bool }
+	SyncAndOpenPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, round : U64, pr_number : Str, wip : Bool }
+	WaitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
+	BabysitPrPayload : { issue : Str, branch : Str, spec_artifact : Str, proof_artifact : Str, arch_summary : Str, review_ledger : Str, pr_number : Str, feedback_digest : Str, round : U64 }
+	ReworkPayload : { issue : Str, branch : Str, spec_artifact : Str, feedback : Str, round : U64, pr_number : Str, wip : Bool }
+	WaitMergePayload : { issue : Str, branch : Str, spec_artifact : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
+	MergePayload : { issue : Str, branch : Str, spec_artifact : Str, pr_number : Str, head_sha : Str, feedback_digest : Str }
 	MergedPayload : { issue : Str, pr_number : Str, merged_sha : Str }
 	AbandonedPayload : { issue : Str, reason : Str }
 	FailedPayload : { issue : Str, reason : Str, followup_issue : Str }
 
-	# --- Only `work` states are dispatched to handlers (`wait` & `terminal` have no handler) ---
+	# --- Only `work` states enter handlers (`wait` and `terminal` have no handler) ---
 
 	WorkState : [
 		Triage(TriagePayload),
 		Implement(ImplementPayload),
-		Gate(GatePayload),
-		Review(ReviewPayload),
-		OpenPr(OpenPrPayload),
-		CheckPr(CheckPrPayload),
+		Prove(ProvePayload),
+		ArchCycle(ArchCyclePayload),
+		ArchVerify(ArchVerifyPayload),
+		ReviewCycle(ReviewCyclePayload),
+		SyncAndOpenPr(SyncAndOpenPrPayload),
+		BabysitPr(BabysitPrPayload),
 		Rework(ReworkPayload),
 		Merge(MergePayload),
 	]
@@ -39,23 +41,27 @@ Generated :: [].{
 	# --- Per-state allowed next states (`allowed : State -> [State]`, enforced by Roc compiler) ---
 
 	NextTriage : [WaitTriage(WaitTriagePayload), Failed(FailedPayload)]
-	NextImplement : [Gate(GatePayload), Failed(FailedPayload)]
-	NextGate : [Review(ReviewPayload), Rework(ReworkPayload)]
-	NextReview : [OpenPr(OpenPrPayload), Rework(ReworkPayload)]
-	NextOpenPr : [WaitPr(WaitPrPayload), Rework(ReworkPayload)]
-	NextCheckPr : [WaitMerge(WaitMergePayload), WaitPr(WaitPrPayload), Rework(ReworkPayload)]
-	NextRework : [Gate(GatePayload), Failed(FailedPayload)]
+	NextImplement : [Prove(ProvePayload), Failed(FailedPayload)]
+	NextProve : [ArchCycle(ArchCyclePayload), Rework(ReworkPayload)]
+	NextArchCycle : [ArchVerify(ArchVerifyPayload), Rework(ReworkPayload)]
+	NextArchVerify : [ReviewCycle(ReviewCyclePayload), Rework(ReworkPayload)]
+	NextReviewCycle : [SyncAndOpenPr(SyncAndOpenPrPayload), Rework(ReworkPayload), Failed(FailedPayload)]
+	NextSyncAndOpenPr : [WaitPr(WaitPrPayload), Prove(ProvePayload), Rework(ReworkPayload)]
+	NextBabysitPr : [WaitMerge(WaitMergePayload), WaitPr(WaitPrPayload), Rework(ReworkPayload)]
+	NextRework : [Prove(ProvePayload), Failed(FailedPayload)]
 	NextMerge : [Merged(MergedPayload), Rework(ReworkPayload), WaitMerge(WaitMergePayload)]
 
 	AnyState : [
 		Triage(TriagePayload),
 		WaitTriage(WaitTriagePayload),
 		Implement(ImplementPayload),
-		Gate(GatePayload),
-		Review(ReviewPayload),
-		OpenPr(OpenPrPayload),
+		Prove(ProvePayload),
+		ArchCycle(ArchCyclePayload),
+		ArchVerify(ArchVerifyPayload),
+		ReviewCycle(ReviewCyclePayload),
+		SyncAndOpenPr(SyncAndOpenPrPayload),
 		WaitPr(WaitPrPayload),
-		CheckPr(CheckPrPayload),
+		BabysitPr(BabysitPrPayload),
 		Rework(ReworkPayload),
 		WaitMerge(WaitMergePayload),
 		Merge(MergePayload),
@@ -77,17 +83,47 @@ Generated :: [].{
 		kind = field(raw, "state")
 		issue = field(raw, "issue")
 		branch = field(raw, "branch")
+		spec_artifact = field(raw, "spec_artifact")
+		proof_artifact = field(raw, "proof_artifact")
+		arch_summary = field(raw, "arch_summary")
+		review_ledger = field(raw, "review_ledger")
+		pr_number = field(raw, "pr_number")
+		feedback_digest = field(raw, "feedback_digest")
 		round = parse_u64(field(raw, "round"))
+		wip = field(raw, "wip") == "true"
 		state = match kind {
-			"triage" => Ok(Triage({ issue, attempt: parse_u64(field(raw, "attempt")) }))
-			"implement" => Ok(Implement({ issue, branch, plan_artifact: field(raw, "plan_artifact") }))
-			"gate" => Ok(Gate({ issue, branch, round }))
-			"review" => Ok(Review({ issue, branch, gate_artifact: field(raw, "gate_artifact"), round }))
-			"open_pr" => Ok(OpenPr({ issue, branch, review_artifact: field(raw, "review_artifact"), round }))
-			"check_pr" => Ok(CheckPr({ issue, branch, pr_number: field(raw, "pr_number"), feedback_digest: field(raw, "feedback_digest"), round }))
-			"rework" => Ok(Rework({ issue, branch, feedback: field(raw, "feedback"), round }))
-			"merge" => Ok(Merge({ issue, branch, pr_number: field(raw, "pr_number"), head_sha: field(raw, "head_sha"), feedback_digest: field(raw, "feedback_digest") }))
-			_ => Err(BadActivation("unknown_or_non_work_state:${kind}"))
+			"triage" =>
+				Ok(Triage({ issue, attempt: parse_u64(field(raw, "attempt")) }))
+			"implement" =>
+				Ok(Implement({ issue, branch, spec_artifact }))
+			"prove" =>
+				Ok(Prove({ issue, branch, spec_artifact, round, pr_number, wip }))
+			"arch_cycle" =>
+				Ok(ArchCycle({ issue, branch, spec_artifact, proof_artifact, round, pr_number, wip }))
+			"arch_verify" =>
+				Ok(ArchVerify({
+					issue,
+					branch,
+					spec_artifact,
+					proof_artifact,
+					test_hash_before: field(raw, "test_hash_before"),
+					arch_summary,
+					round,
+					pr_number,
+					wip,
+				}))
+			"review_cycle" =>
+				Ok(ReviewCycle({ issue, branch, spec_artifact, proof_artifact, arch_summary, round, pr_number, wip }))
+			"sync_and_open_pr" =>
+				Ok(SyncAndOpenPr({ issue, branch, spec_artifact, proof_artifact, arch_summary, review_ledger, round, pr_number, wip }))
+			"babysit_pr" =>
+				Ok(BabysitPr({ issue, branch, spec_artifact, proof_artifact, arch_summary, review_ledger, pr_number, feedback_digest, round }))
+			"rework" =>
+				Ok(Rework({ issue, branch, spec_artifact, feedback: field(raw, "feedback"), round, pr_number, wip }))
+			"merge" =>
+				Ok(Merge({ issue, branch, spec_artifact, pr_number, head_sha: field(raw, "head_sha"), feedback_digest }))
+			_ =>
+				Err(BadActivation("unknown_or_non_work_state:${kind}"))
 		}
 		match state {
 			Ok(s) => Ok({ activation_id, cause, state: s })
@@ -103,23 +139,27 @@ Generated :: [].{
 			WaitTriage(p) =>
 				"{\"state\":\"wait_triage\",\"issue\":${js(p.issue)},\"decision_artifact\":${js(p.decision_artifact)}}"
 			Implement(p) =>
-				"{\"state\":\"implement\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"plan_artifact\":${js(p.plan_artifact)}}"
-			Gate(p) =>
-				"{\"state\":\"gate\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"round\":\"${p.round.to_str()}\"}"
-			Review(p) =>
-				"{\"state\":\"review\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"gate_artifact\":${js(p.gate_artifact)},\"round\":\"${p.round.to_str()}\"}"
-			OpenPr(p) =>
-				"{\"state\":\"open_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"review_artifact\":${js(p.review_artifact)},\"round\":\"${p.round.to_str()}\"}"
+				"{\"state\":\"implement\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)}}"
+			Prove(p) =>
+				"{\"state\":\"prove\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+			ArchCycle(p) =>
+				"{\"state\":\"arch_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+			ArchVerify(p) =>
+				"{\"state\":\"arch_verify\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"test_hash_before\":${js(p.test_hash_before)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+			ReviewCycle(p) =>
+				"{\"state\":\"review_cycle\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
+			SyncAndOpenPr(p) =>
+				"{\"state\":\"sync_and_open_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			WaitPr(p) =>
-				"{\"state\":\"wait_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
-			CheckPr(p) =>
-				"{\"state\":\"check_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
+				"{\"state\":\"wait_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
+			BabysitPr(p) =>
+				"{\"state\":\"babysit_pr\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"proof_artifact\":${js(p.proof_artifact)},\"arch_summary\":${js(p.arch_summary)},\"review_ledger\":${js(p.review_ledger)},\"pr_number\":${js(p.pr_number)},\"feedback_digest\":${js(p.feedback_digest)},\"round\":\"${p.round.to_str()}\"}"
 			Rework(p) =>
-				"{\"state\":\"rework\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"feedback\":${js(p.feedback)},\"round\":\"${p.round.to_str()}\"}"
+				"{\"state\":\"rework\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"feedback\":${js(p.feedback)},\"round\":\"${p.round.to_str()}\",\"pr_number\":${js(p.pr_number)},\"wip\":${jb(p.wip)}}"
 			WaitMerge(p) =>
-				"{\"state\":\"wait_merge\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"pr_number\":${js(p.pr_number)},\"head_sha\":${js(p.head_sha)},\"feedback_digest\":${js(p.feedback_digest)}}"
+				"{\"state\":\"wait_merge\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"pr_number\":${js(p.pr_number)},\"head_sha\":${js(p.head_sha)},\"feedback_digest\":${js(p.feedback_digest)}}"
 			Merge(p) =>
-				"{\"state\":\"merge\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"pr_number\":${js(p.pr_number)},\"head_sha\":${js(p.head_sha)},\"feedback_digest\":${js(p.feedback_digest)}}"
+				"{\"state\":\"merge\",\"issue\":${js(p.issue)},\"branch\":${js(p.branch)},\"spec_artifact\":${js(p.spec_artifact)},\"pr_number\":${js(p.pr_number)},\"head_sha\":${js(p.head_sha)},\"feedback_digest\":${js(p.feedback_digest)}}"
 			Merged(p) =>
 				"{\"state\":\"merged\",\"issue\":${js(p.issue)},\"pr_number\":${js(p.pr_number)},\"merged_sha\":${js(p.merged_sha)}}"
 			Abandoned(p) =>
@@ -138,6 +178,9 @@ js = |s| {
 	s5 = Str.replace_each(s4, "\t", "\\t")
 	"\"${s5}\""
 }
+
+jb : Bool -> Str
+jb = |b| if b { "\"true\"" } else { "\"false\"" }
 
 field : Str, Str -> Str
 field = |json, key| {

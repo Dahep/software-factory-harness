@@ -1,8 +1,15 @@
 # Throwaway project workflow config (prototype for issue #17).
-# Codegen reads this file and emits workflow/Generated.roc + daemon graph metadata.
+# Encodes the `deliver` skill as a deterministic, compiler-checked Roc state machine:
+#   Triage -> WaitTriage (Owner checkpoint)
+#   Phase 1: Implement (TDD Pass 1)
+#   Phase 2: Prove (deterministic test/lint/type/diff gates + proof artifact)
+#   Phase 3: ArchCycle -> ArchVerify (separate fresh-context standards refactor + test lock + re-gate)
+#   Phase 4: ReviewCycle (verbatim diff+spec check, deterministic structure threshold, ledger triage)
+#   Phase 5: SyncAndOpenPr (base sync, secret scan, named-file push, Evidence + Merge Danger PR)
+#   Phase 6: WaitPr -> BabysitPr (WIP+draft on pushback, CI/conflict watch) -> WaitMerge -> Merge -> Merged
 
 schema_version = 1
-workflow_id = "default-loop"
+workflow_id = "default-loop-deliver"
 entry = "triage"
 
 [platform]
@@ -18,7 +25,7 @@ open_or_update_pr = 2
 request_merge = 2
 tracker_create_issue = 1
 
-# --- Declared states (`work`, `wait`, `terminal`) and legal transitions (#12) ---
+# --- Pre-delivery intake & Owner triage checkpoint ---
 
 [states.triage]
 kind = "work"
@@ -31,41 +38,63 @@ group = "Triage"
 decision_schema = "TriageApproval"
 allowed = ["implement", "triage", "abandoned"]
 
+# --- Phase 1: Implement (Pass 1: make requirement work with TDD, no standards refactor yet) ---
+
 [states.implement]
 kind = "work"
-group = "Implement"
-allowed = ["gate", "failed"]
+group = "Phase1:Implement"
+allowed = ["prove", "failed"]
 
-[states.gate]
-kind = "work"
-group = "Implement"
-allowed = ["review", "rework"]
+# --- Phase 2: Prove (deterministic tests/lint/typecheck/diff + observed proof artifact) ---
 
-[states.review]
+[states.prove]
 kind = "work"
-group = "Review"
-allowed = ["open_pr", "rework"]
+group = "Phase2:Prove"
+allowed = ["arch_cycle", "rework"]
 
-[states.open_pr]
+# --- Phase 3: Architecture & Standards Cycle (fresh-context refactor + deterministic test-lock verify) ---
+
+[states.arch_cycle]
 kind = "work"
-group = "PR"
-allowed = ["wait_pr", "rework"]
+group = "Phase3:ArchCycle"
+allowed = ["arch_verify", "rework"]
+
+[states.arch_verify]
+kind = "work"
+group = "Phase3:ArchCycle"
+allowed = ["review_cycle", "rework"]
+
+# --- Phase 4: Review Cycle (multi-family correctness/security/spec + thresholded structure axis) ---
+
+[states.review_cycle]
+kind = "work"
+group = "Phase4:ReviewCycle"
+allowed = ["sync_and_open_pr", "rework", "failed"]
+
+# --- Phase 5: Sync with base, verify clean gates, push & open/update PR (un-WIP if recovering) ---
+
+[states.sync_and_open_pr]
+kind = "work"
+group = "Phase5:OpenPR"
+allowed = ["wait_pr", "prove", "rework"]
+
+# --- Phase 6: Babysit PR (WIP+draft on human pushback, CI/base watch) -> Owner Merge Checkpoint ---
 
 [states.wait_pr]
 kind = "wait"
-group = "PR"
+group = "Phase6:BabysitPR"
 events = ["pr_feedback", "base_moved", "checks_completed"]
-allowed = ["check_pr"]
+allowed = ["babysit_pr"]
 
-[states.check_pr]
+[states.babysit_pr]
 kind = "work"
-group = "PR"
+group = "Phase6:BabysitPR"
 allowed = ["wait_merge", "wait_pr", "rework"]
 
 [states.rework]
 kind = "work"
 group = "Rework"
-allowed = ["gate", "failed"]
+allowed = ["prove", "failed"]
 
 [states.wait_merge]
 kind = "wait"
@@ -79,9 +108,11 @@ kind = "work"
 group = "Merge"
 allowed = ["merged", "rework", "wait_merge"]
 
+# --- Terminals ---
+
 [states.merged]
 kind = "terminal"
-group = "Merge"
+group = "Terminal"
 disposition = "merged"
 tracker_effect = "close"
 

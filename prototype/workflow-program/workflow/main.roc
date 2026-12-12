@@ -5,7 +5,7 @@ import pf.Workdir
 import Generated
 import Loop
 
-## Exhaustive dispatch across every `work` state in `Generated.WorkState`.
+## Generated exhaustive dispatch across every `work` state in `Generated.WorkState`.
 ## Deleting any branch here is a hard compile error in Roc (`non exhaustive match`).
 dispatch! : Generated.WorkState, Workdir => Try(Generated.AnyState, _)
 dispatch! = |state, wd|
@@ -17,33 +17,45 @@ dispatch! = |state, wd|
 			}
 		Implement(p) =>
 			match Loop.on_implement!(p, wd)? {
-				Gate(x) => Ok(Gate(x))
+				Prove(x) => Ok(Prove(x))
 				Failed(x) => Ok(Failed(x))
 			}
-		Gate(p) =>
-			match Loop.on_gate!(p, wd)? {
-				Review(x) => Ok(Review(x))
+		Prove(p) =>
+			match Loop.on_prove!(p, wd)? {
+				ArchCycle(x) => Ok(ArchCycle(x))
 				Rework(x) => Ok(Rework(x))
 			}
-		Review(p) =>
-			match Loop.on_review!(p, wd)? {
-				OpenPr(x) => Ok(OpenPr(x))
+		ArchCycle(p) =>
+			match Loop.on_arch_cycle!(p, wd)? {
+				ArchVerify(x) => Ok(ArchVerify(x))
 				Rework(x) => Ok(Rework(x))
 			}
-		OpenPr(p) =>
-			match Loop.on_open_pr!(p, wd)? {
+		ArchVerify(p) =>
+			match Loop.on_arch_verify!(p, wd)? {
+				ReviewCycle(x) => Ok(ReviewCycle(x))
+				Rework(x) => Ok(Rework(x))
+			}
+		ReviewCycle(p) =>
+			match Loop.on_review_cycle!(p, wd)? {
+				SyncAndOpenPr(x) => Ok(SyncAndOpenPr(x))
+				Rework(x) => Ok(Rework(x))
+				Failed(x) => Ok(Failed(x))
+			}
+		SyncAndOpenPr(p) =>
+			match Loop.on_sync_and_open_pr!(p, wd)? {
 				WaitPr(x) => Ok(WaitPr(x))
+				Prove(x) => Ok(Prove(x))
 				Rework(x) => Ok(Rework(x))
 			}
-		CheckPr(p) =>
-			match Loop.on_check_pr!(p, wd)? {
+		BabysitPr(p) =>
+			match Loop.on_babysit_pr!(p, wd)? {
 				WaitMerge(x) => Ok(WaitMerge(x))
 				WaitPr(x) => Ok(WaitPr(x))
 				Rework(x) => Ok(Rework(x))
 			}
 		Rework(p) =>
 			match Loop.on_rework!(p, wd)? {
-				Gate(x) => Ok(Gate(x))
+				Prove(x) => Ok(Prove(x))
 				Failed(x) => Ok(Failed(x))
 			}
 		Merge(p) =>
