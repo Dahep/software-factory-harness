@@ -24,6 +24,7 @@ Proves end-to-end, strictly offline:
        C) Trying to auto-merge (`BabysitPr` -> `Merge`)
 """
 
+import argparse
 import json
 import os
 import shutil
@@ -35,6 +36,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from adapters import AgentTask, FakeRuntimeAdapter, RuntimeAdapter, T3CodeRuntimeAdapter
 
 ROOT = Path(__file__).resolve().parent
 PLAT = ROOT / "platform"
@@ -112,12 +115,12 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
 
 
 class MockDaemon:
-    """Simulates Factory's Go daemon: owns worktree, artifacts, fd 3 RPC, PR state, and wait states."""
+    """Simulates Factory's Go daemon: owns worktree, artifacts, fd 3 RPC, PR state, wait states, and RuntimeAdapter."""
 
-    def __init__(self, repo_dir: Path, artifacts_dir: Path):
+    def __init__(self, repo_dir: Path, artifacts_dir: Path, adapter: RuntimeAdapter):
         self.repo_dir = repo_dir
         self.artifacts_dir = artifacts_dir
-        self.head_sha = "111aaaa"
+        self.adapter = adapter
         self.pr_number = "42"
         self.pr_draft = False
         self.pr_title = ""
@@ -128,42 +131,38 @@ class MockDaemon:
         self.has_conflicts = False
         self.owner_approved_sha = ""
         self.owner_approved_feedback = ""
-        self.review_round = 0
         self.activation_seq = 0
         self.rpc_log = []
 
-    def handle_rpc(self, req: dict) -> dict:
+    @property
+    def head_sha(self) -> str:
+        return getattr(self.adapter, "head_sha", "111aaaa")
+
+    def handle_rpc(self, req: dict, act_id: str) -> dict:
         method = req["method"]
         params = req.get("params", {})
         idem = req.get("idempotency_key", "")
         self.rpc_log.append((method, idem, params))
 
         if method == "dispatchAgent":
-            seat = params["roster_entry"]
-            prompt = params["prompt"]
-            if seat == "triager":
-                p = self.artifacts_dir / "triage-decision.json"
-                p.write_text('{"acceptance_criteria":["tests pass","fd 3 cloexec holds","no auto-merge"]}\n')
-                return {"status": "completed", "summary": "triaged", "artifact_path": str(p), "transcript_ref": "tx-triage"}
-            if seat == "runner-worker":
-                if "Rework #" in prompt:
-                    (self.repo_dir / "tests_pass.flag").write_text("fixed\n")
-                    self.head_sha = f"sha-{self.activation_seq}"
-                    return {"status": "completed", "summary": "reworked", "artifact_path": "", "transcript_ref": f"tx-rework-{self.activation_seq}"}
-                return {"status": "completed", "summary": "phase1 tdd impl", "artifact_path": "", "transcript_ref": "tx-impl"}
-            if seat == "arch-refactorer":
-                # Behavior-preserving refactor: does NOT touch test_suite.txt (passes test lock)
-                return {"status": "completed", "summary": "refactored(+12/-28,aligned-glossary)", "artifact_path": "", "transcript_ref": f"tx-arch-{self.activation_seq}"}
-            if seat == "diff-reviewer":
-                self.review_round += 1
-                if self.review_round == 1:
-                    return {"status": "completed", "summary": "SHOULD(R1:check-nil-guard)", "artifact_path": "", "transcript_ref": "tx-sec-1"}
-                return {"status": "completed", "summary": "OK(0-blockers,0-shoulds,1-nit)", "artifact_path": "", "transcript_ref": f"tx-sec-{self.review_round}"}
-            if seat == "runner-review":
-                return {"status": "completed", "summary": "OK(spec-faithful)", "artifact_path": "", "transcript_ref": f"tx-spec-{self.review_round}"}
-            if seat == "runner-contrast":
-                return {"status": "completed", "summary": "OK(net=-16-lines)", "artifact_path": "", "transcript_ref": f"tx-struct-{self.review_round}"}
-            return {"status": "refused", "summary": "unknown seat", "artifact_path": "", "transcript_ref": ""}
+            outcome = self.adapter.dispatch(
+                AgentTask(
+                    activation_id=act_id,
+                    roster_entry=params["roster_entry"],
+                    prompt=params["prompt"],
+                    required_output=params.get("required_output", ""),
+                    repo_dir=self.repo_dir,
+                    artifacts_dir=self.artifacts_dir,
+                )
+            )
+            return {
+                "status": outcome.status,
+                "summary": outcome.summary,
+                "artifact_path": outcome.artifact_path,
+                "transcript_ref": outcome.transcript_ref,
+                "resolved_model": outcome.resolved_model,
+                "adapter_kind": outcome.adapter_kind,
+            }
 
         if method == "push":
             return {"branch": "factory/issue-101", "head_sha": self.head_sha}
@@ -229,7 +228,7 @@ class MockDaemon:
                     (length,) = struct.unpack(">I", hdr)
                     body = recv_exact(parent_sock, length)
                     req = json.loads(body.decode("utf-8"))
-                    res = self.handle_rpc(req)
+                    res = self.handle_rpc(req, act_id)
                     rpc_calls_this_act.append((req["method"], req.get("idempotency_key"), req.get("params", {}), res))
                     if "error" in res:
                         resp_obj = {"jsonrpc": "2.0", "id": req["id"], "error": res["error"]}
@@ -277,7 +276,7 @@ class MockDaemon:
         for m, idem, params, res in rpc_calls_this_act:
             extra = ""
             if m == "dispatchAgent":
-                extra = f" seat={params.get('roster_entry')}"
+                extra = f" seat={params.get('roster_entry')} adapter={res.get('adapter_kind')} model={res.get('resolved_model')}"
             elif m == "openOrUpdatePR":
                 extra = f" draft={params.get('draft')} attachments={len(params.get('attachments', []))} title={params.get('title')!r}"
             tag = f"ERR:{res['error']['code']}" if "error" in res else "OK"
@@ -336,6 +335,11 @@ def run_negative_compile_checks(roc: str) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run Factory's harness-independent Roc deliver Loop prototype.")
+    parser.add_argument("--adapter", choices=["fake", "t3code"], default="fake", help="RuntimeAdapter implementation")
+    parser.add_argument("--live", action="store_true", help="With --adapter t3code, call live T3_VM_ENDPOINT instead of dry-run")
+    args = parser.parse_args()
+
     roc = find_roc()
     print("=== Building custom Zig Factory platform + deterministic `deliver` Loop (offline) ===")
     metrics = build(roc)
@@ -344,6 +348,13 @@ def main() -> None:
         f"roc_speed_build={metrics['roc_speed_ms']}ms  "
         f"elf={metrics['bin_bytes']//1024}KiB (stripped={metrics['stripped_bytes']//1024}KiB)"
     )
+
+    if args.adapter == "t3code":
+        adapter: RuntimeAdapter = T3CodeRuntimeAdapter(WORKFLOW / "roster.toml", dry_run=not args.live)
+    else:
+        adapter = FakeRuntimeAdapter()
+    caps = adapter.capabilities()
+    print(f"RuntimeAdapter: kind={caps.adapter_kind} liveness={caps.liveness} in_project_vm={caps.runs_inside_project_vm}")
 
     with tempfile.TemporaryDirectory(prefix="factory-deliver-") as tmp:
         repo = Path(tmp) / "repo"
@@ -362,14 +373,14 @@ def main() -> None:
         )
         make_exec(repo / "check-diff.sh", "#!/bin/sh\necho 'diff --git a/app.go b/app.go'\nexit 0\n")
         make_exec(repo / "hash-tests.sh", "#!/bin/sh\nsha256sum test_suite.txt | cut -d' ' -f1\n")
-        # > 300 lines triggers deterministic runner-contrast structure axis in Phase 4!
+        # > 300 lines triggers deterministic reviewer-structure axis in Phase 4!
         make_exec(repo / "diff-added-lines.sh", "#!/bin/sh\necho 340\n")
         make_exec(repo / "capture-visual-proof.sh", "#!/bin/sh\necho 'PNG-SIMULATED-SCREENSHOT-BYTES'\nexit 0\n")
         make_exec(repo / "sync-base.sh", "#!/bin/sh\nexit 0\n")
         make_exec(repo / "check-secrets.sh", "#!/bin/sh\nexit 0\n")
 
-        daemon = MockDaemon(repo, artifacts)
-        print("\n=== Running full 6-phase deterministic `deliver` Loop over inherited fd 3 ===")
+        daemon = MockDaemon(repo, artifacts, adapter)
+        print(f"\n=== Running full 6-phase deterministic `deliver` Loop over inherited fd 3 (adapter={caps.adapter_kind}) ===")
 
         # 0. Triage -> WaitTriage
         s = daemon.invoke({"state": "triage", "issue": "101", "attempt": "1"})
@@ -418,6 +429,8 @@ def main() -> None:
 
         print(f"\n=== Deliver Loop completed: {final} ===")
         print("Artifacts written outside git worktree:", sorted(p.name for p in artifacts.iterdir()))
+        if isinstance(adapter, T3CodeRuntimeAdapter):
+            print(f"T3 Code adapter resolved {len(adapter.dispatched_requests)} delegate_task requests targeting env={adapter.environment_id}")
 
     run_negative_compile_checks(roc)
 

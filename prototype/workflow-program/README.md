@@ -26,17 +26,20 @@ This directory is a throwaway prototype on branch `prototype/default-loop-roc`. 
 | `platform/Workdir.roc` | Opaque `Workdir` capability separating git worktree (`repo_path`) from Task artifacts (`artifacts_path`) |
 | `platform/Mediated.roc` | Typed wrappers for all 8 mediated ops (#13), including `draft : Bool` (WIP-on-pushback) and `attachments : List(Str)` (host-side Task-scoped visual proof uploads) on `openOrUpdatePR` |
 | `workflow/workflow.toml` | Declared 16-state `deliver` graph (`work` / `wait` / `terminal` + `allowed` targets + mediated caps + platform pin) |
+| `workflow/roster.toml` | Harness-independent Agent Roster binding neutral role seats (`triager`, `implementer`, `arch-refactorer`, `reviewer-security`, `reviewer-spec`, `reviewer-structure`) to a `RuntimeAdapter` (shown with `t3code` running inside the Project VM) |
 | `workflow/Generated.roc` | Illustrative codegen output: per-state payloads, `WorkState`, per-state structural `Next*` return unions, activation codec |
-| `workflow/Loop.roc` | **Author-written default Loop**: all 10 `work` handlers encoding `deliver` Phases 1 to 6 + Triage + Merge |
+| `workflow/Loop.roc` | **Author-written default Loop**: all 10 `work` handlers encoding `deliver` Phases 1 to 6 + Triage + Merge using harness-neutral role seat names |
 | `workflow/main.roc` | Generated exhaustive `dispatch!` across `Generated.WorkState` |
-| `run_demo.py` | One-command offline build, mock daemon over real fd 3 Unix `socketpair`, `FD_CLOEXEC` proof, 24-activation full `deliver` walkthrough, and 3 negative `roc check` tests |
+| `adapters/` | Pluggable `RuntimeAdapter` seam (`base.py`), offline `FakeRuntimeAdapter` (`fake.py`), and `T3CodeRuntimeAdapter` (`t3code.py`) targeting a headless/linked T3 Code environment inside the Project VM |
+| `run_demo.py` | One-command offline build, mock daemon over real fd 3 Unix `socketpair`, `--adapter fake|t3code`, `FD_CLOEXEC` proof, 24-activation full `deliver` walkthrough, and 3 negative `roc check` tests |
 
 ## Run it
 
 Requires `zig` (`0.17.0`), `roc` (`0.1.0-RC2`, via `PATH` or `ROC_BIN`), and `rcrt1.o` + `libc.a` under `platform/targets/x64musl/`.
 
 ```sh
-python3 prototype/workflow-program/run_demo.py
+python3 prototype/workflow-program/run_demo.py --adapter fake    # offline fake RuntimeAdapter
+python3 prototype/workflow-program/run_demo.py --adapter t3code  # offline dry-run via T3CodeRuntimeAdapter + roster.toml
 ```
 
 ## Measured results (Linux x86_64, strictly offline)

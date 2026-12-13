@@ -43,7 +43,7 @@ Loop :: [].{
 	on_implement! : Generated.ImplementPayload, Workdir => Try(Generated.NextImplement, _)
 	on_implement! = |p, _wd| {
 		res = Mediated.dispatch_agent!({
-			roster_entry: "runner-worker",
+			roster_entry: "implementer",
 			prompt: "Phase 1 (TDD): implement minimal fix for issue #${p.issue} on ${p.branch} using ${p.spec_artifact}. Named-file commits only; leave standards refactoring to Phase 3.",
 			required_output: "diff",
 		})?
@@ -214,19 +214,19 @@ Loop :: [].{
 			return Ok(Failed({ issue: p.issue, reason: "review_package_missing_diff_or_spec", followup_issue: "" }))
 		}
 
-		# Cross-family axes: errors/security (`diff-reviewer`) + standards/spec (`runner-review`)
+		# Cross-family axes: errors/security + standards/spec (neutral role seats; harness/model bound in roster.toml)
 		sec_rev = Mediated.dispatch_agent!({
-			roster_entry: "diff-reviewer",
+			roster_entry: "reviewer-security",
 			prompt: "Phase 4 (Errors/Security): inspect verbatim diff and run repros/tests for issue #${p.issue}. Spec: ${spec_raw}",
 			required_output: "review-security.json",
 		})?
 		spec_rev = Mediated.dispatch_agent!({
-			roster_entry: "runner-review",
+			roster_entry: "reviewer-spec",
 			prompt: "Phase 4 (Standards/Spec): verify fidelity to spec and Fowler smell baseline for issue #${p.issue}. Spec: ${spec_raw}",
 			required_output: "review-spec.json",
 		})?
 
-		# Deterministic structure-axis threshold (> 300 added lines -> dispatch `runner-contrast`)
+		# Deterministic structure-axis threshold (> 300 added lines -> dispatch structure reviewer seat)
 		lines_res = wd.run!("./diff-added-lines.sh")?
 		added_lines = match U64.from_str(Str.trim(lines_res.stdout)) {
 			Ok(n) => n
@@ -234,7 +234,7 @@ Loop :: [].{
 		}
 		struct_summary = if added_lines > 300 {
 			sr = Mediated.dispatch_agent!({
-				roster_entry: "runner-contrast",
+				roster_entry: "reviewer-structure",
 				prompt: "Phase 4 (Structure axis, added=${added_lines.to_str()} lines): check maintainability, abstraction depth, net-line delta.",
 				required_output: "review-structure.json",
 			})?
@@ -407,7 +407,7 @@ Loop :: [].{
 	on_rework! : Generated.ReworkPayload, Workdir => Try(Generated.NextRework, _)
 	on_rework! = |p, _wd| {
 		res = Mediated.dispatch_agent!({
-			roster_entry: "runner-worker",
+			roster_entry: "implementer",
 			prompt: "Rework #${p.issue} (${p.branch}), named-file commits only. Address: ${p.feedback}",
 			required_output: "diff",
 		})?
