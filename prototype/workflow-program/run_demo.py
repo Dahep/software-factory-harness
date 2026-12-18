@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
 """
-Throwaway prototype driver for Factory's deterministic `deliver` Default Loop in Roc 0.1.0-RC2
-on a custom Zig platform (#17).
+Automated end-to-end verification suite for Factory's full workflow-program prototype.
 
-Proves end-to-end, strictly offline:
-  1. Compiles platform/host.zig -> libhost.a (x86_64-linux-musl) with Zig.
-  2. Compiles workflow/main.roc -> static-PIE ELF with `roc build --no-cache --opt=speed`.
-  3. Runs a mock Go-daemon simulator speaking 4-byte big-endian length-prefixed JSON-RPC 2.0
-     over a real inherited bidirectional Unix socketpair on fd 3.
-  4. Proves FD_CLOEXEC: `./run-gates.sh` fails if `/proc/self/fd/3` exists in child processes.
-  5. Walks a Task through all 6 `deliver` phases + Triage + Merge:
-       Triage -> WaitTriage (Owner approves)
-       -> Phase 1 Implement
-       -> Phase 2 Prove (fails!) -> Rework -> Prove (passes!)
-       -> Phase 3 ArchCycle (fresh context) -> ArchVerify (test-hash lock + re-gate)
-       -> Phase 4 ReviewCycle (diff+spec assert, >300-line runner-contrast, SHOULD -> Rework -> re-prove -> clean)
-       -> Phase 5 SyncAndOpenPr (sync-base, secret scan, push, real PR Summary/Evidence/Merge Danger)
-       -> Phase 6 WaitPr -> BabysitPr (human pushback -> IMMEDIATE WIP+draft PR -> Rework -> ... -> ready PR -> WaitMerge)
-       -> Merge (stale_approval -> WIP+Rework; live approval -> squash merge -> Merged).
-  6. Runs three negative compile checks via `roc check`:
+Proves, strictly offline:
+  1. Real `codegen.py` from `workflow.toml` + `roster.toml` + `skills/*/SKILL.md` (and `--check`).
+  2. Zig `host.zig` -> `libhost.a` + Roc `main.roc` -> static-PIE ELF build.
+  3. Real inherited fd 3 Unix `socketpair` RPC with `FD_CLOEXEC` verified in child gates.
+  4. Full 24-activation `deliver` Loop walkthrough on both `fake` and `t3code-dry-run` adapters:
+       - Triage -> WaitTriage (Owner approves)
+       - Phase 1 Implement -> Phase 2 Prove (fails -> Rework -> passes + visual screenshot `.png`)
+       - Phase 3 ArchCycle -> ArchVerify (test-hash lock + re-gate)
+       - Phase 4 ReviewCycle (**PARALLEL `dispatchWave`** across 3 seats with wall-clock concurrency proof!)
+       - Phase 5 SyncAndOpenPr (base sync, secret scan, push, PR with screenshot `attachments`)
+       - Phase 6 WaitPr -> BabysitPr (pushback -> immediate WIP + draft) -> Rework -> WaitMerge -> Merge
+         (stale_approval refusal -> WIP + Rework -> live approval -> Merged)
+  5. Deterministic `SkillTracker` SQLite ledger: verifies every declared skill invocation,
+     content digest, workflow friction (`gate_failed`, `review_blocker`, `owner_pushback`),
+     resolution closure (`resolve`), and live read-only T3 DB extraction (`extract_t3_thread_telemetry`).
+  6. Five negative compile checks via `roc check`:
        A) Missing handler branch (`ArchVerify`)
-       B) Trying to skip Phase 3 (`Prove` -> `ReviewCycle`)
-       C) Trying to auto-merge (`BabysitPr` -> `Merge`)
+       B) Skipping Phase 3 (`Prove` -> `ReviewCycle`)
+       C) Auto-merge bypass (`BabysitPr` -> `Merge`)
+       D) Undeclared project-owned skill (`UnknownSkill`)
+       E) Undeclared roster seat (`UnknownSeat`)
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -38,93 +41,24 @@ import time
 from pathlib import Path
 
 from adapters import AgentTask, FakeRuntimeAdapter, RuntimeAdapter, T3CodeRuntimeAdapter
-
-ROOT = Path(__file__).resolve().parent
-PLAT = ROOT / "platform"
-WORKFLOW = ROOT / "workflow"
-BIN = WORKFLOW / "default-loop.bin"
-STRIPPED = WORKFLOW / "default-loop.stripped"
-
-DEFAULT_ROC = Path(
-    "/home/dherrmann/.t3/userdata/providers/antigravity/"
-    "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/"
-    "antigravity-acp/brain/59ec8a61-97cb-4a0d-818a-c5d19b142373/"
-    "scratch/lang-spike/tools/roc/roc-linux_x86_64-0.1.0-RC2/roc"
-)
-
-
-def find_roc() -> str:
-    env_roc = os.environ.get("ROC_BIN")
-    if env_roc:
-        return env_roc
-    which = shutil.which("roc")
-    if which:
-        return which
-    if DEFAULT_ROC.exists():
-        return str(DEFAULT_ROC)
-    sys.exit("roc 0.1.0-RC2 binary not found; set ROC_BIN=/path/to/roc")
-
-
-def build(roc: str) -> dict:
-    t0 = time.perf_counter()
-    subprocess.run(
-        [
-            "zig",
-            "build-lib",
-            str(PLAT / "host.zig"),
-            "-target",
-            "x86_64-linux-musl",
-            "-O",
-            "ReleaseSmall",
-            "-fPIE",
-            "-lc",
-            f"-femit-bin={PLAT / 'targets/x64musl/libhost.a'}",
-        ],
-        check=True,
-    )
-    zig_ms = (time.perf_counter() - t0) * 1000
-
-    t0 = time.perf_counter()
-    subprocess.run(
-        [roc, "build", "--no-cache", "--opt=speed", f"--output={BIN}", "main.roc"],
-        cwd=WORKFLOW,
-        check=True,
-    )
-    roc_ms = (time.perf_counter() - t0) * 1000
-
-    subprocess.run(["strip", "-o", str(STRIPPED), str(BIN)], check=True)
-    return {
-        "zig_ms": round(zig_ms, 1),
-        "libhost_bytes": (PLAT / "targets/x64musl/libhost.a").stat().st_size,
-        "roc_speed_ms": round(roc_ms, 1),
-        "bin_bytes": BIN.stat().st_size,
-        "stripped_bytes": STRIPPED.stat().st_size,
-    }
-
-
-def recv_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = []
-    got = 0
-    while got < n:
-        part = sock.recv(n - got)
-        if not part:
-            return b""
-        chunks.append(part)
-        got += len(part)
-    return b"".join(chunks)
+from codegen import generate, load_and_validate
+from factory import BIN, PLAT, ROOT, STRIPPED, WORKFLOW, _format_wave_response, build_workflow, find_roc, recv_exact
+from skill_tracker import SkillTracker, default_t3_db_path, extract_t3_thread_telemetry
 
 
 class MockDaemon:
-    """Simulates Factory's Go daemon: owns worktree, artifacts, fd 3 RPC, PR state, wait states, and RuntimeAdapter."""
+    """Offline mock daemon exercising all 9 mediated ops (including parallel `dispatchWave`) + `SkillTracker`."""
 
-    def __init__(self, repo_dir: Path, artifacts_dir: Path, adapter: RuntimeAdapter):
+    def __init__(self, spec, repo_dir: Path, artifacts_dir: Path, adapter: RuntimeAdapter, tracker: SkillTracker):
+        self.spec = spec
         self.repo_dir = repo_dir
         self.artifacts_dir = artifacts_dir
         self.adapter = adapter
+        self.tracker = tracker
         self.pr_number = "42"
         self.pr_draft = False
         self.pr_title = ""
-        self.pr_attachments = []
+        self.pr_attachments: list[str] = []
         self.feedback_digest = "fb-0"
         self.pending_pr_feedback = ""
         self.checks_green = True
@@ -132,30 +66,60 @@ class MockDaemon:
         self.owner_approved_sha = ""
         self.owner_approved_feedback = ""
         self.activation_seq = 0
-        self.rpc_log = []
+        self.rpc_log: list[tuple[str, str, dict]] = []
+        self.wave_wall_ms: list[tuple[int, float]] = []
 
     @property
     def head_sha(self) -> str:
         return getattr(self.adapter, "head_sha", "111aaaa")
 
-    def handle_rpc(self, req: dict, act_id: str) -> dict:
+    def _to_task(self, act_id: str, state_name: str, p: dict) -> AgentTask:
+        skills = tuple(p.get("skills", []))
+        return AgentTask(
+            activation_id=act_id,
+            roster_entry=p["roster_entry"],
+            prompt=p["prompt"],
+            required_output=p.get("required_output", ""),
+            repo_dir=self.repo_dir,
+            artifacts_dir=self.artifacts_dir,
+            skills=skills,
+            skill_files={sk: self.spec.skills[sk].path for sk in skills if sk in self.spec.skills},
+            skill_digests={sk: f"sha256:{self.spec.skills[sk].sha256[:16]}" for sk in skills if sk in self.spec.skills},
+            state_name=state_name,
+            task_id="issue-101",
+        )
+
+    def _track(self, task: AgentTask, outcome) -> None:
+        self.tracker.record_dispatch(
+            task_id=task.task_id,
+            activation_id=task.activation_id,
+            state=task.state_name,
+            seat=task.roster_entry,
+            skills=list(task.skills),
+            skill_digests=task.skill_digests,
+            adapter=outcome.adapter_kind,
+            provider=outcome.provider,
+            model=outcome.resolved_model,
+            t3_thread_id=outcome.t3_thread_id,
+            t3_thread_link=outcome.t3_thread_link,
+            repo="demo-repo",
+            worktree=str(self.repo_dir),
+            duration_ms=outcome.duration_ms,
+            outcome_status=outcome.status,
+        )
+
+    def handle_rpc(self, req: dict, act_id: str, state_name: str) -> dict:
         method = req["method"]
         params = req.get("params", {})
         idem = req.get("idempotency_key", "")
         self.rpc_log.append((method, idem, params))
 
         if method == "dispatchAgent":
-            outcome = self.adapter.dispatch(
-                AgentTask(
-                    activation_id=act_id,
-                    roster_entry=params["roster_entry"],
-                    prompt=params["prompt"],
-                    required_output=params.get("required_output", ""),
-                    repo_dir=self.repo_dir,
-                    artifacts_dir=self.artifacts_dir,
-                )
-            )
+            atask = self._to_task(act_id, state_name, params)
+            outcome = self.adapter.dispatch(atask)
+            self._track(atask, outcome)
             return {
+                "roster_entry": outcome.roster_entry or atask.roster_entry,
                 "status": outcome.status,
                 "summary": outcome.summary,
                 "artifact_path": outcome.artifact_path,
@@ -164,6 +128,16 @@ class MockDaemon:
                 "adapter_kind": outcome.adapter_kind,
             }
 
+        if method == "dispatchWave":
+            atasks = [self._to_task(act_id, state_name, r) for r in params.get("requests", [])]
+            t0 = time.perf_counter()
+            outcomes = self.adapter.dispatch_wave(atasks)
+            wall_ms = (time.perf_counter() - t0) * 1000
+            self.wave_wall_ms.append((len(atasks), round(wall_ms, 1)))
+            for t, o in zip(atasks, outcomes):
+                self._track(t, o)
+            return _format_wave_response(outcomes)
+
         if method == "push":
             return {"branch": "factory/issue-101", "head_sha": self.head_sha}
 
@@ -171,7 +145,6 @@ class MockDaemon:
             self.pr_draft = bool(params.get("draft", False))
             self.pr_title = params.get("title", "")
             self.pr_attachments = list(params.get("attachments", []))
-            # Host-side verification: every attachment must live inside the Task's artifacts dir
             for att in self.pr_attachments:
                 if not str(Path(att).resolve()).startswith(str(self.artifacts_dir.resolve())):
                     return {"error": {"code": "task_mismatch", "message": f"attachment outside artifacts dir: {att}"}}
@@ -200,26 +173,24 @@ class MockDaemon:
             return {"merged_sha": f"squash-{self.head_sha}"}
 
         if method == "trackerTransition":
-            return {"applied": f"{params.get('target_state')}:{params.get('label')}"}
+            return {"applied": params.get("target_state", "")}
 
         if method == "trackerComment":
-            return {"comment_id": f"cmt-{len(self.rpc_log)}"}
+            return {"comment_id": "c-9001"}
 
         if method == "trackerCreateIssue":
             return {"issue_number": "102"}
 
-        return {"error": {"code": "unknown_op", "message": method}}
+        return {"error": {"code": "unknown_method", "message": method}}
 
-    def invoke(self, state_dict: dict, cause: str = "entry") -> dict:
+    def invoke(self, state_obj: dict, cause: str = "entry") -> tuple[dict, float]:
         self.activation_seq += 1
-        act_id = f"act-{self.activation_seq}"
-        payload = {"activation_id": act_id, "cause": cause, **state_dict}
-        raw_in = json.dumps(payload, separators=(",", ":"))
-
+        act_id = f"act-{self.activation_seq:03d}"
+        state_name = state_obj["state"]
         parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        rpc_calls_this_act = []
+        os.set_inheritable(child_sock.fileno(), True)
 
-        def serve_fd3():
+        def server() -> None:
             try:
                 while True:
                     hdr = recv_exact(parent_sock, 4)
@@ -227,212 +198,288 @@ class MockDaemon:
                         break
                     (length,) = struct.unpack(">I", hdr)
                     body = recv_exact(parent_sock, length)
+                    if not body:
+                        break
                     req = json.loads(body.decode("utf-8"))
-                    res = self.handle_rpc(req, act_id)
-                    rpc_calls_this_act.append((req["method"], req.get("idempotency_key"), req.get("params", {}), res))
-                    if "error" in res:
-                        resp_obj = {"jsonrpc": "2.0", "id": req["id"], "error": res["error"]}
-                    else:
-                        resp_obj = {"jsonrpc": "2.0", "id": req["id"], "result": res}
-                    encoded = json.dumps(resp_obj, separators=(",", ":")).encode("utf-8")
-                    parent_sock.sendall(struct.pack(">I", len(encoded)) + encoded)
+                    resp = self.handle_rpc(req, act_id, state_name)
+                    resp_bytes = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                    parent_sock.sendall(struct.pack(">I", len(resp_bytes)) + resp_bytes)
             finally:
                 parent_sock.close()
 
-        t = threading.Thread(target=serve_fd3, daemon=True)
+        t = threading.Thread(target=server, daemon=True)
         t.start()
 
-        def preexec():
-            os.dup2(child_sock.fileno(), 3)
+        env = os.environ.copy()
+        env["FACTORY_WORKDIR"] = str(self.repo_dir)
+        env["FACTORY_ARTIFACTS"] = str(self.artifacts_dir)
+        env["FACTORY_ACTIVATION_ID"] = act_id
+
+        payload = {"activation_id": act_id, "cause": cause, **state_obj}
+        stdin_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+        def setup_fd3() -> None:
+            if child_sock.fileno() != 3:
+                os.dup2(child_sock.fileno(), 3)
+                os.close(child_sock.fileno())
             os.set_inheritable(3, True)
 
-        env = dict(
-            os.environ,
-            FACTORY_WORKDIR=str(self.repo_dir),
-            FACTORY_ARTIFACTS=str(self.artifacts_dir),
-            FACTORY_ACTIVATION_ID=act_id,
-        )
         t0 = time.perf_counter()
-        proc = subprocess.run(
-            [str(STRIPPED)],
-            input=raw_in.encode("utf-8"),
-            capture_output=True,
+        proc = subprocess.Popen(
+            [str(BIN)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=env,
-            preexec_fn=preexec,
+            preexec_fn=setup_fd3,
             close_fds=False,
         )
-        ms = (time.perf_counter() - t0) * 1000
         child_sock.close()
-        t.join(timeout=2)
+        stdout_b, stderr_b = proc.communicate(stdin_bytes)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        t.join(timeout=2.0)
 
         if proc.returncode != 0:
-            raise RuntimeError(
-                f"Activation {act_id} ({state_dict['state']}) exited {proc.returncode}:\n"
-                f"stdout={proc.stdout.decode()}\nstderr={proc.stderr.decode()}"
-            )
+            raise RuntimeError(f"Activation {act_id} exited {proc.returncode}: {stderr_b.decode()}")
 
-        out = json.loads(proc.stdout.decode("utf-8").strip())
-        print(f"[{act_id:>6}] {state_dict['state']:<16} -> {out['state']:<16} ({ms:4.1f} ms)")
-        for m, idem, params, res in rpc_calls_this_act:
-            extra = ""
-            if m == "dispatchAgent":
-                extra = f" seat={params.get('roster_entry')} adapter={res.get('adapter_kind')} model={res.get('resolved_model')}"
-            elif m == "openOrUpdatePR":
-                extra = f" draft={params.get('draft')} attachments={len(params.get('attachments', []))} title={params.get('title')!r}"
-            tag = f"ERR:{res['error']['code']}" if "error" in res else "OK"
-            print(f"         fd3 {m:<18} key={idem:<34} -> {tag}{extra}")
-        return out
+        nxt = json.loads(stdout_b.decode().strip())
+        if nxt.get("state") == "rework":
+            fb = nxt.get("feedback", "")
+            kind = {
+                "prove": "gate_failed",
+                "arch_verify": "test_lock_violated" if "test_lock" in fb else "gate_failed",
+                "review_cycle": "review_blocker",
+                "babysit_pr": "owner_pushback",
+            }.get(state_name, "workflow_rework")
+            self.tracker.record_workflow_friction("issue-101", kind, fb)
+        return nxt, round(elapsed_ms, 2)
 
 
-def make_exec(path: Path, body: str) -> None:
-    path.write_text(body)
-    path.chmod(0o755)
+def setup_demo_repo(repo_dir: Path) -> None:
+    scripts = {
+        "run-gates.sh": (
+            "#!/bin/sh\n"
+            "if [ -e /proc/self/fd/3 ]; then\n"
+            "  echo 'SECURITY_VIOLATION: fd 3 leaked into child command!' >&2\n"
+            "  exit 99\n"
+            "fi\n"
+            "if [ \"$(cat gate-pass.flag 2>/dev/null)\" = 'pass' ]; then\n"
+            "  echo 'tests=14 passed, lint=ok, typecheck=ok, fd3_closed=true'\n"
+            "  exit 0\n"
+            "else\n"
+            "  echo 'unit test TestParserNil failed' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+        ),
+        "check-diff.sh": "#!/bin/sh\necho 'diff_non_empty=true'\nexit 0\n",
+        "hash-tests.sh": "#!/bin/sh\necho 'sha256:tests-locked-aaa111'\nexit 0\n",
+        "diff-added-lines.sh": "#!/bin/sh\ncat diff-lines.txt 2>/dev/null || echo 40\n",
+        "sync-base.sh": "#!/bin/sh\necho 'base_synced=clean'\nexit 0\n",
+        "check-secrets.sh": "#!/bin/sh\necho 'secrets=none'\nexit 0\n",
+        "capture-visual-proof.sh": "#!/bin/sh\nprintf 'PNG_PLACEHOLDER_1280x720_DESKTOP_MOBILE'\nexit 0\n",
+    }
+    for name, content in scripts.items():
+        p = repo_dir / name
+        p.write_text(content, encoding="utf-8")
+        p.chmod(0o755)
 
 
-def run_negative_compile_checks(roc: str) -> None:
-    print("\n=== Negative compile checks (`roc check --no-cache`) ===")
-    main_p = WORKFLOW / "main.roc"
-    loop_p = WORKFLOW / "Loop.roc"
-    main_orig = main_p.read_text()
-    loop_orig = loop_p.read_text()
-    try:
-        # A) Delete ArchVerify handler branch -> non exhaustive match
-        broken_main = main_orig.replace(
-            """\t\tArchVerify(p) =>
-\t\t\tmatch Loop.on_arch_verify!(p, wd)? {
-\t\t\t\tReviewCycle(x) => Ok(ReviewCycle(x))
-\t\t\t\tRework(x) => Ok(Rework(x))
-\t\t\t}""",
+def run_negative_compile_tests(roc: str) -> None:
+    print("\n=== Negative compile checks (5 compiler-enforced guarantees) ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_root = Path(tmp)
+        shutil.copytree(PLAT, tmp_root / "platform")
+        shutil.copytree(WORKFLOW, tmp_root / "workflow")
+        wf = tmp_root / "workflow"
+
+        def expect_fail(label: str, filename: str, old: str, new: str) -> None:
+            p = wf / filename
+            orig = p.read_text(encoding="utf-8")
+            assert old in orig, f"pattern not found in {filename} for {label}"
+            p.write_text(orig.replace(old, new, 1), encoding="utf-8")
+            res = subprocess.run([roc, "check", "--no-cache", "main.roc"], cwd=wf, capture_output=True, text=True)
+            p.write_text(orig, encoding="utf-8")
+            assert res.returncode != 0, f"Expected compile error for {label}"
+            first_err = next((ln for ln in (res.stdout + res.stderr).splitlines() if "ERROR" in ln or "missing" in ln.lower() or "does not" in ln.lower() or "TYPE" in ln), "compile error")
+            print(f"  [PASS] {label}: rejected ({first_err.strip()})")
+
+        expect_fail(
+            "A) Missing handler branch (ArchVerify)",
+            "main.roc",
+            "\t\tArchVerify(p) =>\n\t\t\tmatch Loop.on_arch_verify!(p, wd)? {\n\t\t\t\tReviewCycle(x) => Ok(ReviewCycle(x))\n\t\t\t\tRework(x) => Ok(Rework(x))\n\t\t\t}\n",
             "",
         )
-        main_p.write_text(broken_main)
-        r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
-        print(f"A) Missing handler branch (ArchVerify) -> exit={r.returncode}")
-        print("\n".join((r.stdout + r.stderr).splitlines()[:12]))
-        main_p.write_text(main_orig)
-
-        # B) Try to skip Phase 3: Prove returning ReviewCycle directly
-        broken_loop = loop_orig.replace(
+        expect_fail(
+            "B) Skipping Phase 3 (Prove -> ReviewCycle)",
+            "Loop.roc",
             "Ok(ArchCycle({",
-            "Ok(ReviewCycle({ arch_summary: \"skipped\",",
-            1,
+            "Ok(ReviewCycle({",
         )
-        loop_p.write_text(broken_loop)
-        r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
-        print(f"\nB) Skipping Phase 3 (Prove -> ReviewCycle) -> exit={r.returncode}")
-        print("\n".join((r.stdout + r.stderr).splitlines()[:10]))
-        loop_p.write_text(loop_orig)
+        expect_fail(
+            "C) Auto-merge bypass (BabysitPr -> Merge)",
+            "Loop.roc",
+            "Ok(WaitMerge({",
+            "Ok(Merge({",
+        )
+        expect_fail(
+            "D) Undeclared project-owned skill (UnknownSkill)",
+            "Loop.roc",
+            "[Triage],",
+            "[UnknownSkill],",
+        )
+        expect_fail(
+            "E) Undeclared roster seat (UnknownSeat)",
+            "Loop.roc",
+            "Triager,",
+            "UnknownSeat,",
+        )
 
-        # C) Try to auto-merge: BabysitPr returning Merge directly instead of WaitMerge
-        broken_loop = loop_orig.replace("Ok(WaitMerge({", "Ok(Merge({", 1)
-        loop_p.write_text(broken_loop)
-        r = subprocess.run([roc, "check", "--no-cache", "--no-color", "main.roc"], cwd=WORKFLOW, capture_output=True, text=True)
-        print(f"\nC) Auto-merge bypass (BabysitPr -> Merge) -> exit={r.returncode}")
-        print("\n".join((r.stdout + r.stderr).splitlines()[:10]))
-    finally:
-        main_p.write_text(main_orig)
-        loop_p.write_text(loop_orig)
+
+def run_walkthrough(adapter_name: str, spec) -> None:
+    print(f"\n=== 24-activation deliver walkthrough (adapter={adapter_name}) ===")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        repo_dir = tmp_path / "repo"
+        artifacts_dir = tmp_path / "artifacts"
+        repo_dir.mkdir()
+        artifacts_dir.mkdir()
+        setup_demo_repo(repo_dir)
+
+        tracker_db = tmp_path / "skill-telemetry.sqlite"
+        tracker = SkillTracker(db_path=tracker_db, project_skills_dir=spec.skills_dir)
+
+        if adapter_name == "fake":
+            adapter: RuntimeAdapter = FakeRuntimeAdapter(wave_delay_s=0.12)
+        else:
+            adapter = T3CodeRuntimeAdapter(WORKFLOW / "roster.toml", dry_run=True, wave_delay_s=0.12)
+
+        daemon = MockDaemon(spec, repo_dir, artifacts_dir, adapter, tracker)
+
+        def step(state_obj: dict, cause: str = "entry") -> dict:
+            nxt, ms = daemon.invoke(state_obj, cause)
+            print(f"  {daemon.activation_seq:02d}. {state_obj['state']:16s} -> {nxt['state']:16s} ({ms:5.1f} ms)")
+            return nxt
+
+        # 0. Triage -> WaitTriage -> Owner approves -> Implement
+        st = step({"state": "triage", "issue": "101", "attempt": "1"})
+        assert st["state"] == "wait_triage"
+        st = step({"state": "implement", "issue": "101", "branch": "factory/issue-101", "spec_artifact": st["decision_artifact"]}, "owner_approved_triage")
+        assert st["state"] == "prove"
+
+        # 1. Phase 2 Prove fails -> Rework -> Prove passes -> ArchCycle -> ArchVerify -> ReviewCycle
+        st = step(st)
+        assert st["state"] == "rework" and "phase2_gates_failed" in st["feedback"]
+        st = step(st)
+        assert st["state"] == "prove"
+        st = step(st)
+        assert st["state"] == "arch_cycle" and st["visual_artifact"].endswith(".png")
+        st = step(st)
+        assert st["state"] == "arch_verify"
+        st = step(st)
+        assert st["state"] == "review_cycle"
+
+        # 2. Phase 4 ReviewCycle (PARALLEL 3-seat dispatchWave) -> SHOULD -> Rework -> Prove -> Arch -> Review (clean)
+        st = step(st)
+        assert st["state"] == "rework" and "SHOULD" in st["feedback"]
+        st = step(st)
+        st = step(st)
+        st = step(st)
+        st = step(st)
+        assert st["state"] == "review_cycle"
+        st = step(st)
+        assert st["state"] == "sync_and_open_pr"
+
+        # 3. Phase 5 SyncAndOpenPr -> WaitPr -> BabysitPr (pushback -> WIP + draft!) -> Rework -> ... -> WaitMerge
+        st = step(st)
+        assert st["state"] == "wait_pr"
+        assert daemon.pr_draft is False and len(daemon.pr_attachments) == 1 and daemon.pr_attachments[0].endswith(".png")
+
+        daemon.pending_pr_feedback = "Please tighten empty-input error message."
+        daemon.feedback_digest = "fb-1"
+        st = step({**st, "state": "babysit_pr"}, "pr_feedback")
+        assert st["state"] == "rework" and st["wip"] == "true"
+        assert daemon.pr_draft is True and daemon.pr_title.startswith("WIP:")
+
+        st = step(st)  # rework -> prove
+        st = step(st)  # prove -> arch_cycle
+        st = step(st)  # arch_cycle -> arch_verify
+        st = step(st)  # arch_verify -> review_cycle
+        st = step(st)  # review_cycle -> sync_and_open_pr
+        st = step(st)  # sync_and_open_pr -> wait_pr (un-WIP, draft=False!)
+        assert st["state"] == "wait_pr" and daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:")
+
+        daemon.pending_pr_feedback = ""
+        st = step({**st, "state": "babysit_pr"}, "checks_completed")
+        assert st["state"] == "wait_merge"
+
+        # 4. Stale merge approval rejected -> WIP + Rework; then live approval -> Merged!
+        daemon.owner_approved_sha = "old-sha"
+        daemon.owner_approved_feedback = "fb-1"
+        stale = step({**st, "state": "merge"}, "owner_approved_merge")
+        assert stale["state"] == "rework" and "stale_approval" in stale["feedback"] and daemon.pr_draft is True
+
+        daemon.owner_approved_sha = daemon.head_sha
+        daemon.owner_approved_feedback = daemon.feedback_digest
+        merged = step({**st, "state": "merge"}, "owner_approved_merge")
+        assert merged["state"] == "merged" and merged["merged_sha"].startswith("squash-")
+
+        # 5. Verify true wall-clock parallelism on 3-seat dispatchWave (each seat sleeps 120ms; sequential would be >= 360ms)
+        assert len(daemon.wave_wall_ms) == 3, f"expected 3 dispatchWave calls, got {daemon.wave_wall_ms}"
+        for n_seats, w_ms in daemon.wave_wall_ms:
+            assert n_seats == 3, f"expected 3 seats (>300 lines), got {n_seats}"
+            assert w_ms < 280.0, f"expected parallel wave < 280ms (3 x 120ms sequential = 360ms), got {w_ms}ms"
+        print(f"  [PASS] parallel dispatchWave verified: {daemon.wave_wall_ms} (all 3-seat waves < 280ms vs 360ms sequential)")
+
+        # 6. Verify deterministic SkillTracker SQLite ledger
+        stats = tracker.stats()
+        total_inv = sum(r["invocations"] for r in stats)
+        total_frict = sum(r["friction_events"] for r in stats)
+        assert total_inv == 17, f"expected 17 deterministic skill invocations, got {total_inv}"
+        assert total_frict >= 3, f"expected >= 3 workflow friction rows (gate/review/pushback), got {total_frict}"
+        assert tracker.resolve(1, "abc1234") is True
+        print(f"  [PASS] SkillTracker SQLite ledger verified: {len(stats)} skills, {total_inv} invocations, {total_frict} friction rows")
+
+        if isinstance(adapter, T3CodeRuntimeAdapter):
+            assert len(adapter.dispatched_requests) == 17
+            assert all("--provider" in r["cmd"] and "--model" in r["cmd"] for r in adapter.dispatched_requests)
+            print(f"  [PASS] T3CodeRuntimeAdapter built {len(adapter.dispatched_requests)} valid `t3 thread start` commands")
+
+
+def verify_live_t3_db_reader(spec) -> None:
+    db = default_t3_db_path()
+    if not db.is_file():
+        print("\n=== T3 DB live read-only probe skipped (statev2.sqlite not found) ===")
+        return
+    # Verify read-only extraction against THIS live T3 thread (ground truth)
+    tel = extract_t3_thread_telemetry(db, "8dd69db8-0123-4828-bf11-7266dff80687", spec.skills_dir)
+    assert tel["found"], "expected current thread to be found in statev2.sqlite"
+    assert tel["input_tokens"] > 0, "expected real token usage from orchestration_v2_projection_provider_turns"
+    print(
+        f"\n=== Live read-only T3 DB telemetry probe ===\n"
+        f"  [PASS] statev2.sqlite read-only extraction: input_tokens={tel['input_tokens']}, "
+        f"output_tokens={tel['output_tokens']}, ambient_reads={len(tel['ambient_skill_reads'])}, "
+        f"friction_rows={len(tel['friction'])}"
+    )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Factory's harness-independent Roc deliver Loop prototype.")
-    parser.add_argument("--adapter", choices=["fake", "t3code"], default="fake", help="RuntimeAdapter implementation")
-    parser.add_argument("--live", action="store_true", help="With --adapter t3code, call live T3_VM_ENDPOINT instead of dry-run")
+    parser = argparse.ArgumentParser(description="Run full offline verification suite for Factory prototype.")
+    parser.add_argument("--adapter", choices=["fake", "t3code-dry-run", "all"], default="all")
     args = parser.parse_args()
 
     roc = find_roc()
-    print("=== Building custom Zig Factory platform + deterministic `deliver` Loop (offline) ===")
-    metrics = build(roc)
-    print(
-        f"zig_build={metrics['zig_ms']}ms  libhost.a={metrics['libhost_bytes']//1024}KiB  "
-        f"roc_speed_build={metrics['roc_speed_ms']}ms  "
-        f"elf={metrics['bin_bytes']//1024}KiB (stripped={metrics['stripped_bytes']//1024}KiB)"
-    )
+    spec = generate(WORKFLOW, check_only=False)
+    generate(WORKFLOW, check_only=True)
+    info = build_workflow(roc=roc, force=True)
+    print(f"[build] {json.dumps(info)}")
 
-    if args.adapter == "t3code":
-        adapter: RuntimeAdapter = T3CodeRuntimeAdapter(WORKFLOW / "roster.toml", dry_run=not args.live)
-    else:
-        adapter = FakeRuntimeAdapter()
-    caps = adapter.capabilities()
-    print(f"RuntimeAdapter: kind={caps.adapter_kind} liveness={caps.liveness} in_project_vm={caps.runs_inside_project_vm}")
+    adapters = ["fake", "t3code-dry-run"] if args.adapter == "all" else [args.adapter]
+    for ad in adapters:
+        run_walkthrough(ad, spec)
 
-    with tempfile.TemporaryDirectory(prefix="factory-deliver-") as tmp:
-        repo = Path(tmp) / "repo"
-        artifacts = Path(tmp) / "artifacts"
-        repo.mkdir()
-        artifacts.mkdir()
-        (repo / "test_suite.txt").write_text("assert(result == 42)\n")
-
-        # Deterministic repo gate scripts (all run with FD_CLOEXEC on fd 3)
-        make_exec(
-            repo / "run-gates.sh",
-            "#!/bin/sh\n"
-            "if [ -e /proc/self/fd/3 ]; then echo 'SECURITY_FAIL: fd 3 leaked!' >&2; exit 99; fi\n"
-            "if [ -f tests_pass.flag ]; then echo 'tests+lint+typecheck PASS (fd 3 closed)'; exit 0; fi\n"
-            "echo 'unit test failed: missing tests_pass.flag' >&2; exit 1\n",
-        )
-        make_exec(repo / "check-diff.sh", "#!/bin/sh\necho 'diff --git a/app.go b/app.go'\nexit 0\n")
-        make_exec(repo / "hash-tests.sh", "#!/bin/sh\nsha256sum test_suite.txt | cut -d' ' -f1\n")
-        # > 300 lines triggers deterministic reviewer-structure axis in Phase 4!
-        make_exec(repo / "diff-added-lines.sh", "#!/bin/sh\necho 340\n")
-        make_exec(repo / "capture-visual-proof.sh", "#!/bin/sh\necho 'PNG-SIMULATED-SCREENSHOT-BYTES'\nexit 0\n")
-        make_exec(repo / "sync-base.sh", "#!/bin/sh\nexit 0\n")
-        make_exec(repo / "check-secrets.sh", "#!/bin/sh\nexit 0\n")
-
-        daemon = MockDaemon(repo, artifacts, adapter)
-        print(f"\n=== Running full 6-phase deterministic `deliver` Loop over inherited fd 3 (adapter={caps.adapter_kind}) ===")
-
-        # 0. Triage -> WaitTriage
-        s = daemon.invoke({"state": "triage", "issue": "101", "attempt": "1"})
-        assert s["state"] == "wait_triage"
-        print(f"         (parked in wait_triage; channel closed; Owner approves {s['decision_artifact']})")
-
-        # Phases 1 -> 2 (fails) -> Rework -> 2 (passes) -> 3a ArchCycle -> 3b ArchVerify ->
-        # 4 ReviewCycle (SHOULD R1 + runner-contrast!) -> Rework -> 2 -> 3a -> 3b -> 4 (clean) -> 5 SyncAndOpenPr -> WaitPr
-        s = {"state": "implement", "issue": "101", "branch": "factory/issue-101", "spec_artifact": s["decision_artifact"]}
-        while s["state"] != "wait_pr":
-            s = daemon.invoke(s)
-        assert daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:")
-        assert len(daemon.pr_attachments) == 1 and daemon.pr_attachments[0].endswith(".png"), "Visual proof attachment missing!"
-        print(f"         (parked in wait_pr; PR #{s['pr_number']} ready, draft={daemon.pr_draft}, attachments={daemon.pr_attachments}, digest={s['feedback_digest']})")
-
-        # Phase 6: Human pushback arrives -> BabysitPr MUST immediately flip PR to draft=True + WIP: BEFORE Rework!
-        daemon.feedback_digest = "fb-1"
-        daemon.pending_pr_feedback = "drop the unused helper"
-        s = daemon.invoke({**s, "state": "babysit_pr"}, cause="event:pr_feedback")
-        assert s["state"] == "rework"
-        assert daemon.pr_draft is True and daemon.pr_title.startswith("WIP:"), "WIP-on-pushback safety override violated!"
-        print(f"         (WIP-on-pushback verified: draft={daemon.pr_draft}, title={daemon.pr_title!r})")
-
-        # Rework -> Prove -> ArchCycle -> ArchVerify -> ReviewCycle -> SyncAndOpenPr (un-WIPs & marks ready!) -> WaitPr
-        daemon.pending_pr_feedback = ""
-        while s["state"] != "wait_pr":
-            s = daemon.invoke(s)
-        assert daemon.pr_draft is False and not daemon.pr_title.startswith("WIP:"), "PR was not restored to ready!"
-
-        # Phase 6: CI green, clean -> BabysitPr -> WaitMerge (never auto-merges!)
-        s = daemon.invoke({**s, "state": "babysit_pr"}, cause="event:checks_completed")
-        assert s["state"] == "wait_merge"
-        print(f"         (parked in wait_merge; head={s['head_sha']} digest={s['feedback_digest']})")
-
-        # Stale-approval check -> flips back to WIP+draft and routes to Rework
-        daemon.owner_approved_sha = "000stale"
-        daemon.owner_approved_feedback = s["feedback_digest"]
-        refused = daemon.invoke({**s, "state": "merge"}, cause="decision:approve")
-        assert refused["state"] == "rework" and daemon.pr_draft is True
-
-        # Live Owner approval -> Merge -> trackerTransition -> Merged
-        daemon.owner_approved_sha = s["head_sha"]
-        daemon.owner_approved_feedback = s["feedback_digest"]
-        final = daemon.invoke({**s, "state": "merge"}, cause="decision:approve")
-        assert final["state"] == "merged"
-
-        print(f"\n=== Deliver Loop completed: {final} ===")
-        print("Artifacts written outside git worktree:", sorted(p.name for p in artifacts.iterdir()))
-        if isinstance(adapter, T3CodeRuntimeAdapter):
-            print(f"T3 Code adapter resolved {len(adapter.dispatched_requests)} delegate_task requests targeting env={adapter.environment_id}")
-
-    run_negative_compile_checks(roc)
+    verify_live_t3_db_reader(spec)
+    run_negative_compile_tests(roc)
+    print("\nALL PROTOTYPE VERIFICATION CHECKS PASSED.")
 
 
 if __name__ == "__main__":

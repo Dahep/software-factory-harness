@@ -5,6 +5,7 @@ import Host
 Workdir :: {
 	repo_path : Str,
 	artifacts_path : Str,
+	gates_dir : Str,
 }.{
 	CmdOutput : {
 		exit_code : I64,
@@ -21,7 +22,13 @@ Workdir :: {
 			Ok(repo_path) =>
 				match Host.env_var!("FACTORY_ARTIFACTS") {
 					Err(e) => Err(EnvErr(e))
-					Ok(artifacts_path) => Ok(Workdir.{ repo_path, artifacts_path })
+					Ok(artifacts_path) => {
+						gates_dir = match Host.env_var!("FACTORY_GATES_DIR") {
+							Ok(g) => g
+							Err(_) => ""
+						}
+						Ok(Workdir.{ repo_path, artifacts_path, gates_dir })
+					}
 				}
 		}
 
@@ -33,6 +40,18 @@ Workdir :: {
 			Err(e) => Err(CmdFailed(e))
 			Ok(raw) => parse_cmd_output(raw)
 		}
+
+	## Run a repo-local gate script (`./<name>`) if executable in the worktree,
+	## otherwise fall back to the daemon-supplied default gate under FACTORY_GATES_DIR.
+	run_gate! : Workdir, Str => Try(CmdOutput, [CmdFailed(Str)])
+	run_gate! = |wd, script_name| {
+		cmd = if wd.gates_dir != "" {
+			"if [ -x \"./${script_name}\" ]; then \"./${script_name}\"; else \"${wd.gates_dir}/${script_name}\"; fi"
+		} else {
+			"\"./${script_name}\""
+		}
+		wd.run!(cmd)
+	}
 
 	read_file! : Workdir, Str => Try(Str, [FsErr(Str)])
 	read_file! = |wd, rel_path|

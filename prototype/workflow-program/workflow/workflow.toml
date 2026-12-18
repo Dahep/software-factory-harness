@@ -1,11 +1,12 @@
-# Throwaway project workflow config (prototype for issue #17).
-# Encodes the `deliver` skill as a deterministic, compiler-checked Roc state machine:
+# Project workflow definition for Factory's deterministic `deliver` Loop.
+# Source of truth for `codegen.py` -> generates `workflow/Generated.roc` and `workflow/main.roc`.
+#
 #   Triage -> WaitTriage (Owner checkpoint)
 #   Phase 1: Implement (TDD Pass 1)
-#   Phase 2: Prove (deterministic test/lint/type/diff gates + proof artifact)
+#   Phase 2: Prove (deterministic test/lint/type/diff gates + visual proof artifact)
 #   Phase 3: ArchCycle -> ArchVerify (separate fresh-context standards refactor + test lock + re-gate)
-#   Phase 4: ReviewCycle (verbatim diff+spec check, deterministic structure threshold, ledger triage)
-#   Phase 5: SyncAndOpenPr (base sync, secret scan, named-file push, Evidence + Merge Danger PR)
+#   Phase 4: ReviewCycle (parallel `dispatchWave`, verbatim diff+spec check, >300-line structure axis)
+#   Phase 5: SyncAndOpenPr (base sync, secret scan, push, Summary/Evidence/Merge Danger PR)
 #   Phase 6: WaitPr -> BabysitPr (WIP+draft on pushback, CI/conflict watch) -> WaitMerge -> Merge -> Merged
 
 schema_version = 1
@@ -17,8 +18,23 @@ name = "factory-roc-platform"
 version = "0.1.0-proto"
 sha256 = "sha256:prototype-local-zig-host"
 
+[skills]
+# Project-owned skills live inside this repo and are hashed into `workflow_digest`.
+# Codegen emits a closed `SkillId` union; dispatching an undeclared skill is a Roc compile error.
+dir = "../skills"
+declared = [
+  "triage",
+  "implement-tdd",
+  "arch-cycle",
+  "review-security",
+  "review-spec",
+  "review-structure",
+  "rework",
+]
+
 [mediated_caps]
 dispatch_agent = 5
+dispatch_wave = 3
 tracker_comment = 3
 push = 2
 open_or_update_pr = 2
@@ -31,12 +47,14 @@ tracker_create_issue = 1
 kind = "work"
 group = "Triage"
 allowed = ["wait_triage", "failed"]
+payload = { issue = "Str", attempt = "U64" }
 
 [states.wait_triage]
 kind = "wait"
 group = "Triage"
 decision_schema = "TriageApproval"
 allowed = ["implement", "triage", "abandoned"]
+payload = { issue = "Str", decision_artifact = "Str" }
 
 # --- Phase 1: Implement (Pass 1: make requirement work with TDD, no standards refactor yet) ---
 
@@ -44,6 +62,7 @@ allowed = ["implement", "triage", "abandoned"]
 kind = "work"
 group = "Phase1:Implement"
 allowed = ["prove", "failed"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str" }
 
 # --- Phase 2: Prove (deterministic tests/lint/typecheck/diff + observed proof artifact) ---
 
@@ -51,6 +70,7 @@ allowed = ["prove", "failed"]
 kind = "work"
 group = "Phase2:Prove"
 allowed = ["arch_cycle", "rework"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
 # --- Phase 3: Architecture & Standards Cycle (fresh-context refactor + deterministic test-lock verify) ---
 
@@ -58,18 +78,21 @@ allowed = ["arch_cycle", "rework"]
 kind = "work"
 group = "Phase3:ArchCycle"
 allowed = ["arch_verify", "rework"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
 [states.arch_verify]
 kind = "work"
 group = "Phase3:ArchCycle"
 allowed = ["review_cycle", "rework"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", test_hash_before = "Str", arch_summary = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
-# --- Phase 4: Review Cycle (multi-family correctness/security/spec + thresholded structure axis) ---
+# --- Phase 4: Review Cycle (parallel cross-family wave + thresholded structure axis) ---
 
 [states.review_cycle]
 kind = "work"
 group = "Phase4:ReviewCycle"
 allowed = ["sync_and_open_pr", "rework", "failed"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", arch_summary = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
 # --- Phase 5: Sync with base, verify clean gates, push & open/update PR (un-WIP if recovering) ---
 
@@ -77,6 +100,7 @@ allowed = ["sync_and_open_pr", "rework", "failed"]
 kind = "work"
 group = "Phase5:OpenPR"
 allowed = ["wait_pr", "prove", "rework"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", arch_summary = "Str", review_ledger = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
 # --- Phase 6: Babysit PR (WIP+draft on human pushback, CI/base watch) -> Owner Merge Checkpoint ---
 
@@ -85,16 +109,19 @@ kind = "wait"
 group = "Phase6:BabysitPR"
 events = ["pr_feedback", "base_moved", "checks_completed"]
 allowed = ["babysit_pr"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", arch_summary = "Str", review_ledger = "Str", pr_number = "Str", feedback_digest = "Str", round = "U64" }
 
 [states.babysit_pr]
 kind = "work"
 group = "Phase6:BabysitPR"
 allowed = ["wait_merge", "wait_pr", "rework"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", proof_artifact = "Str", visual_artifact = "Str", arch_summary = "Str", review_ledger = "Str", pr_number = "Str", feedback_digest = "Str", round = "U64" }
 
 [states.rework]
 kind = "work"
 group = "Rework"
 allowed = ["prove", "failed"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", feedback = "Str", round = "U64", pr_number = "Str", wip = "Bool" }
 
 [states.wait_merge]
 kind = "wait"
@@ -102,11 +129,13 @@ group = "Merge"
 decision_schema = "MergeApproval"
 events = ["pr_feedback", "base_moved"]
 allowed = ["merge", "rework", "abandoned"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", pr_number = "Str", head_sha = "Str", feedback_digest = "Str" }
 
 [states.merge]
 kind = "work"
 group = "Merge"
 allowed = ["merged", "rework", "wait_merge"]
+payload = { issue = "Str", branch = "Str", spec_artifact = "Str", pr_number = "Str", head_sha = "Str", feedback_digest = "Str" }
 
 # --- Terminals ---
 
@@ -115,15 +144,18 @@ kind = "terminal"
 group = "Terminal"
 disposition = "merged"
 tracker_effect = "close"
+payload = { issue = "Str", pr_number = "Str", merged_sha = "Str" }
 
 [states.abandoned]
 kind = "terminal"
 group = "Terminal"
 disposition = "abandoned"
 tracker_effect = "leave_open"
+payload = { issue = "Str", reason = "Str" }
 
 [states.failed]
 kind = "terminal"
 group = "Terminal"
 disposition = "failed"
 tracker_effect = "leave_open"
+payload = { issue = "Str", reason = "Str", followup_issue = "Str" }

@@ -1,38 +1,67 @@
-# Illustrative harness-independent Agent Roster (ADR-0007 without Dhall).
-# Workflow code in Loop.roc names only neutral role IDs (`triager`, `implementer`,
-# `arch-refactorer`, `reviewer-security`, `reviewer-spec`, `reviewer-structure`).
-# The RuntimeAdapter binds each seat to a concrete runtime (T3 Code, OpenCode, Fake, etc.)
-# without changing a line of workflow code.
+# Harness-independent Agent Roster (ADR-0007 without Dhall).
+# Workflow code in Loop.roc names only generated `Generated.SeatId` tags:
+#   Triager, Implementer, ArchRefactorer, ReviewerSecurity, ReviewerSpec, ReviewerStructure.
+# Swapping providers, models, or the RuntimeAdapter leaves Loop.roc untouched.
 
 schema_version = 1
 
 [runtime]
-# Swapping `adapter` from "t3code" to "opencode" or "fake" leaves Loop.roc untouched.
 adapter = "t3code"
-# ADR-0004 containment: T3 Code runs as a headless/linked environment inside the Project VM
-# (`t3 --no-browser --host 127.0.0.1 --port <port>`) reached over host->VM SSH forward.
-vm_mode = "linked-vm-environment"
+# Dogfooding mode uses the running local T3 Code server + isolated git worktree.
+# Future ADR-0004 VM mode flips `base_dir` / SSH transport without touching Loop.roc (#34).
+mode = "local-t3-worktree"
 
 [seats.triager]
 role = "research"
-models = ["claude-sonnet-4-6", "gemini-2.5-pro"]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = ["thought_level=medium"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/deepseek-v4.1-flash", options = ["variant=medium"] },
+]
 
 [seats.implementer]
 role = "implementation"
-models = ["claude-sonnet-4-6", "gpt-5.3-codex"]
+provider = "antigravity"
+model = "gemini-4-neon"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/deepseek-v4.1-flash", options = ["variant=high"] },
+]
 
 [seats.arch-refactorer]
 role = "implementation"
-models = ["gpt-5.3-codex", "claude-sonnet-4-6"]
+# Separate model family from implementer for fresh-context standards pass.
+provider = "opencode"
+model = "opencode-go/deepseek-v4.1-flash"
+options = ["variant=high"]
+fallbacks = [
+  { provider = "antigravity", model = "claude-sonnet-5-5", options = ["thought_level=high"] },
+]
 
 [seats.reviewer-security]
 role = "review"
-models = ["gpt-5.3-codex", "claude-opus-4-6"]
+provider = "opencode"
+model = "opencode-go/deepseek-v4.1-flash"
+options = ["variant=high"]
+fallbacks = [
+  { provider = "antigravity", model = "claude-opus-5-5", options = ["thought_level=high"] },
+]
 
 [seats.reviewer-spec]
 role = "review"
-models = ["claude-opus-4-6", "gemini-2.5-pro"]
+provider = "antigravity"
+model = "claude-sonnet-5-5"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode/claude-sonnet-5-5", options = ["variant=high"] },
+]
 
 [seats.reviewer-structure]
 role = "review"
-models = ["gemini-2.5-pro", "claude-opus-4-6"]
+provider = "antigravity"
+model = "gemini-4-hydrogen"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/glm-5.3-flash", options = ["variant=high"] },
+]

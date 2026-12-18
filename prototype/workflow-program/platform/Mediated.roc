@@ -1,6 +1,6 @@
 import Host
 
-## Closed 8-operation mediated daemon surface (#13) over inherited fd 3 framed JSON-RPC 2.0.
+## Mediated daemon surface (#13, #14, #33) over inherited fd 3 framed JSON-RPC 2.0.
 ## Idempotency keys `(activation_id, op, call_seq)` are auto-generated in host.zig.
 Mediated :: [].{
 	OpErr : [
@@ -15,7 +15,15 @@ Mediated :: [].{
 
 	AgentStatus : [Completed, Incomplete, Stalled, Crashed, Exhausted, Blocked, Refused]
 
+	AgentRequest : {
+		roster_entry : Str,
+		skills : List(Str),
+		prompt : Str,
+		required_output : Str,
+	}
+
 	AgentReceipt : {
+		roster_entry : Str,
 		status : AgentStatus,
 		summary : Str,
 		artifact_path : Str,
@@ -47,26 +55,31 @@ Mediated :: [].{
 		merged_sha : Str,
 	}
 
-	# 1. dispatchAgent (AtMostOncePerRetry)
-	dispatch_agent! : { roster_entry : Str, prompt : Str, required_output : Str } => Try(AgentReceipt, OpErr)
+	# 1. dispatchAgent (AtMostOncePerRetry; declares project-owned skills explicitly)
+	dispatch_agent! : AgentRequest => Try(AgentReceipt, OpErr)
 	dispatch_agent! = |req| {
-		params = "{\"roster_entry\":${json_str(req.roster_entry)},\"prompt\":${json_str(req.prompt)},\"required_output\":${json_str(req.required_output)}}"
+		params = encode_agent_request(req)
 		resp = call_rpc!("dispatchAgent", params)?
-		status = match extract_field(resp, "status") {
-			"completed" => Completed
-			"incomplete" => Incomplete
-			"stalled" => Stalled
-			"crashed" => Crashed
-			"exhausted" => Exhausted
-			"blocked" => Blocked
-			_ => Refused
-		}
 		Ok({
-			status,
+			roster_entry: req.roster_entry,
+			status: parse_agent_status(extract_field(resp, "status")),
 			summary: extract_field(resp, "summary"),
 			artifact_path: extract_field(resp, "artifact_path"),
 			transcript_ref: extract_field(resp, "transcript_ref"),
 		})
+	}
+
+	# 1b. dispatchWave (AtMostOncePerRetry; runs multiple fresh-context agent seats in parallel)
+	dispatch_wave! : List(AgentRequest) => Try(List(AgentReceipt), OpErr)
+	dispatch_wave! = |reqs| {
+		encoded = Str.join_with(List.map(reqs, encode_agent_request), ",")
+		params = "{\"requests\":[${encoded}]}"
+		resp = call_rpc!("dispatchWave", params)?
+		count = match U64.from_str(extract_field(resp, "count")) {
+			Ok(n) => n
+			Err(_) => 0
+		}
+		Ok(collect_wave_receipts(resp, 0, count, []))
 	}
 
 	# 2. push (AtLeastOncePerRetry)
@@ -143,6 +156,41 @@ Mediated :: [].{
 	}
 }
 
+encode_agent_request : Mediated.AgentRequest -> Str
+encode_agent_request = |req| {
+	skill_items = Str.join_with(List.map(req.skills, json_str), ",")
+	"{\"roster_entry\":${json_str(req.roster_entry)},\"skills\":[${skill_items}],\"prompt\":${json_str(req.prompt)},\"required_output\":${json_str(req.required_output)}}"
+}
+
+parse_agent_status : Str -> Mediated.AgentStatus
+parse_agent_status = |raw|
+	match raw {
+		"completed" => Completed
+		"incomplete" => Incomplete
+		"stalled" => Stalled
+		"crashed" => Crashed
+		"exhausted" => Exhausted
+		"blocked" => Blocked
+		_ => Refused
+	}
+
+collect_wave_receipts : Str, U64, U64, List(Mediated.AgentReceipt) -> List(Mediated.AgentReceipt)
+collect_wave_receipts = |resp, idx, count, acc|
+	if idx >= count {
+		acc
+	} else {
+		p = "r${idx.to_str()}_"
+		rec : Mediated.AgentReceipt
+		rec = {
+			roster_entry: extract_field(resp, "${p}roster_entry"),
+			status: parse_agent_status(extract_field(resp, "${p}status")),
+			summary: extract_field(resp, "${p}summary"),
+			artifact_path: extract_field(resp, "${p}artifact_path"),
+			transcript_ref: extract_field(resp, "${p}transcript_ref"),
+		}
+		collect_wave_receipts(resp, idx + 1, count, List.append(acc, rec))
+	}
+
 call_rpc! : Str, Str => Try(Str, Mediated.OpErr)
 call_rpc! = |method, params|
 	match Host.rpc_call!(method, params) {
@@ -175,16 +223,50 @@ json_str = |s| {
 	"\"${s5}\""
 }
 
-## Throwaway prototype field extractor for flat JSON string fields: `"key":"value"`.
+## Extract and unescape a flat JSON string field `"key":"value"` or `"key": "value"`.
 extract_field : Str, Str -> Str
 extract_field = |json, key| {
-	needle = "\"${key}\":\""
+	needle = "\"${key}\":"
 	match Str.split_first(json, needle) {
 		Err(_) => ""
-		Ok({ before: _, after }) =>
-			match Str.split_first(after, "\"") {
-				Ok({ before, after: _ }) => before
-				Err(_) => ""
+		Ok({ before: _, after }) => {
+			trimmed = Str.trim_start(after)
+			match Str.split_first(trimmed, "\"") {
+				Ok({ before: "", after: rest }) => unescape_json_str(take_json_string(rest))
+				_ => ""
 			}
+		}
 	}
+}
+
+take_json_string : Str -> Str
+take_json_string = |s| {
+	bytes = Str.to_utf8(s)
+	go = |idx, escaped, acc|
+		match List.get(bytes, idx) {
+			Err(_) => acc
+			Ok(b) =>
+				if escaped {
+					go(idx + 1, False, List.append(acc, b))
+				} else if b == 92 {
+					go(idx + 1, True, List.append(acc, b))
+				} else if b == 34 {
+					acc
+				} else {
+					go(idx + 1, False, List.append(acc, b))
+				}
+		}
+	match Str.from_utf8(go(0, False, [])) {
+		Ok(v) => v
+		Err(_) => ""
+	}
+}
+
+unescape_json_str : Str -> Str
+unescape_json_str = |s| {
+	s1 = Str.replace_each(s, "\\n", "\n")
+	s2 = Str.replace_each(s1, "\\r", "\r")
+	s3 = Str.replace_each(s2, "\\t", "\t")
+	s4 = Str.replace_each(s3, "\\\"", "\"")
+	Str.replace_each(s4, "\\\\", "\\")
 }
