@@ -1,0 +1,8 @@
+# Build artifacts and runtime prototype state (never commit binaries or local task DBs)
+platform/targets/x64musl/*.a
+platform/targets/x64musl/*.o
+workflow/default-loop.bin
+workflow/default-loop.stripped
+.factory-proto/
+__pycache__/
+adapters/__pycache__/

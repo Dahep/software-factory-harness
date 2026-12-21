@@ -1,0 +1,67 @@
+# Harness-independent Agent Roster (ADR-0007 without Dhall).
+# Workflow code in Loop.roc names only generated `Generated.SeatId` tags:
+#   Triager, Implementer, ArchRefactorer, ReviewerSecurity, ReviewerSpec, ReviewerStructure.
+# Swapping providers, models, or the RuntimeAdapter leaves Loop.roc untouched.
+
+schema_version = 1
+
+[runtime]
+adapter = "t3code"
+# Dogfooding mode uses the running local T3 Code server + isolated git worktree.
+# Future ADR-0004 VM mode flips `base_dir` / SSH transport without touching Loop.roc (#34).
+mode = "local-t3-worktree"
+
+[seats.triager]
+role = "research"
+provider = "antigravity"
+model = "gemini-4-neon"
+options = ["thought_level=medium"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/deepseek-v4.1-flash", options = ["variant=medium"] },
+]
+
+[seats.implementer]
+role = "implementation"
+provider = "antigravity"
+model = "gemini-4-neon"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/deepseek-v4.1-flash", options = ["variant=high"] },
+]
+
+[seats.arch-refactorer]
+role = "implementation"
+# Separate model family from implementer for fresh-context standards pass.
+provider = "opencode"
+model = "opencode-go/deepseek-v4.1-flash"
+options = ["variant=high"]
+fallbacks = [
+  { provider = "antigravity", model = "claude-sonnet-5-5", options = ["thought_level=high"] },
+]
+
+[seats.reviewer-security]
+role = "review"
+provider = "opencode"
+model = "opencode-go/deepseek-v4.1-flash"
+options = ["variant=high"]
+fallbacks = [
+  { provider = "antigravity", model = "claude-opus-5-5", options = ["thought_level=high"] },
+]
+
+[seats.reviewer-spec]
+role = "review"
+provider = "antigravity"
+model = "claude-sonnet-5-5"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode/claude-sonnet-5-5", options = ["variant=high"] },
+]
+
+[seats.reviewer-structure]
+role = "review"
+provider = "antigravity"
+model = "gemini-4-hydrogen"
+options = ["thought_level=high"]
+fallbacks = [
+  { provider = "opencode", model = "opencode-go/glm-5.3-flash", options = ["variant=high"] },
+]
