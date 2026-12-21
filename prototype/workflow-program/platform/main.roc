@@ -20,7 +20,7 @@ platform ""
 	}
 	targets: {
 		inputs_dir: "targets/",
-		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a"] },
+		x64musl: { inputs: ["rcrt1.o", "libhost.a", app, "libc.a", "libzigc.a", "libcompiler_rt.a"] },
 	}
 
 import Host

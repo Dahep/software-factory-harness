@@ -14,7 +14,7 @@ A working prototype of Factory's deterministic `deliver` Loop in **Roc `0.1.0-RC
 ## Prerequisites
 
 - `roc` (`0.1.0-RC2`) on `PATH` or via `ROC_BIN=/path/to/roc`
-- `zig` (`0.17.0`) and `strip` (`build_workflow` auto-provisions `platform/targets/x64musl/{rcrt1.o,libc.a}` via `zig cc` on fresh clones)
+- `zig` (`0.17.0`) and `strip` (`build_workflow` auto-provisions the `x64musl` CRT/libc archives in `platform/targets/x64musl/` via `zig cc` on fresh clones)
 - `python3` (3.11+ with `tomllib`)
 - `gh` authenticated for GitHub reads/writes, and a running local `t3` server for `--adapter t3code`
 

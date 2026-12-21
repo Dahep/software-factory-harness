@@ -84,11 +84,10 @@ def state_root_for(repo_root: Path) -> Path:
 
 
 def _ensure_musl_crt(target_dir: Path) -> None:
-    """Auto-provision x86_64-linux-musl rcrt1.o and libc.a via `zig cc` on fresh clones."""
+    """Auto-provision x86_64-linux-musl CRT/libc/compiler-rt archives via `zig cc` on fresh clones."""
     target_dir.mkdir(parents=True, exist_ok=True)
-    rcrt1 = target_dir / "rcrt1.o"
-    libc = target_dir / "libc.a"
-    if rcrt1.is_file() and libc.is_file():
+    needed = ("rcrt1.o", "libc.a", "libzigc.a", "libcompiler_rt.a")
+    if all((target_dir / name).is_file() for name in needed):
         return
     with tempfile.TemporaryDirectory() as tmp:
         c_src = Path(tmp) / "stub.c"
@@ -99,17 +98,18 @@ def _ensure_musl_crt(target_dir: Path) -> None:
             stderr=subprocess.STDOUT,
             text=True,
         )
-        found_rcrt1 = None
-        found_libc = None
+        found: dict[str, Path] = {}
         for tok in out.split():
-            if tok.endswith("rcrt1.o") and Path(tok).is_file():
-                found_rcrt1 = Path(tok)
-            elif tok.endswith("libc.a") and Path(tok).is_file():
-                found_libc = Path(tok)
-        if not found_rcrt1 or not found_libc:
-            raise RuntimeError("Could not locate musl rcrt1.o and libc.a from `zig cc -v` output")
-        shutil.copy2(found_rcrt1, rcrt1)
-        shutil.copy2(found_libc, libc)
+            p = Path(tok)
+            if p.name in needed and p.is_file():
+                found[p.name] = p
+        missing = [name for name in needed if name not in found]
+        if missing:
+            raise RuntimeError(
+                f"Could not locate musl link inputs ({', '.join(missing)}) from `zig cc -v` output"
+            )
+        for name in needed:
+            shutil.copy2(found[name], target_dir / name)
 
 
 def build_workflow(roc: str | None = None, force: bool = False) -> dict:
