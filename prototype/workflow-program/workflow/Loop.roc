@@ -259,14 +259,14 @@ Loop :: [].{
 		ledger_text = "round=${p.round.to_str()} | ${Str.join_with(entries, " | ")}${struct_note}"
 		ledger_artifact = wd.write_artifact!("phase4-review-ledger-round-${p.round.to_str()}.txt", ledger_text)?
 
-		any_failed = List.any(receipts, |r| match r.status {
+		any_failed = List.len(receipts) != List.len(wave) or List.any(receipts, |r| match r.status {
 			Completed => False
 			_ => True
 		})
 		if any_failed {
 			Ok(Failed({ issue: p.issue, reason: "review_wave_seat_failed: ${ledger_text}", followup_issue: "" }))
-		} else if Str.contains(ledger_text, "BLOCKER") or Str.contains(ledger_text, "SHOULD") {
-			# Deterministic ledger triage: blockers or shoulds route back to Rework -> Prove; nits-only ships.
+		} else if Str.contains(ledger_text, "VERDICT=BLOCKER") or Str.contains(ledger_text, "VERDICT=SHOULD") {
+			# Deterministic ledger triage: structured VERDICT=BLOCKER or VERDICT=SHOULD routes to Rework; nits-only ships.
 			Ok(Rework({
 				issue: p.issue,
 				branch: p.branch,
@@ -346,7 +346,7 @@ Loop :: [].{
 		})?
 		_ = Mediated.tracker_comment!({
 			body: "PR #${pr.pr_number} ready for CI/review at ${pushed.head_sha}.",
-			logical_key: "pr-ready-${p.issue}-round-${p.round.to_str()}",
+			logical_key: "pr-ready-${p.issue}-${pushed.head_sha}",
 		})?
 		status = Mediated.get_pr_status!({ since_feedback_digest: "" })?
 		Ok(WaitPr({

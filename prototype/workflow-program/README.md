@@ -1,15 +1,22 @@
-# Workflow program — full working prototype
+# Workflow program — throwaway dogfooding prototype
 
-A working, dogfoodable prototype of Factory's deterministic `deliver` Loop in **Roc `0.1.0-RC2`** on a custom **Zig `x86_64-linux-musl`** platform, with:
+> **Prototype status:** This directory is a throwaway dogfooding prototype built to test Factory's workflow-program rewrite (#8, #12, #13, #14, #17, #24, #33) on this repository before rewriting the v1 spec. It intentionally departs from superseded v1 ADRs (Python daemon instead of Go ADR-0001, Roc + Zig + TOML instead of Dhall ADR-0006, and local T3 Code server + isolated git worktree instead of per-project `devvm` pairing while #34 is researched).
+
+A working prototype of Factory's deterministic `deliver` Loop in **Roc `0.1.0-RC2`** on a custom **Zig `x86_64-linux-musl`** platform, with:
 
 - **Real codegen from `workflow/workflow.toml` + `workflow/roster.toml` + `skills/*/SKILL.md`** ([codegen.py](codegen.py)) generating typed `Generated.roc` and `main.roc` (`SeatId`, `SkillId`, pinned skill SHA-256 digests, `workflow_digest`, per-state `Next*` return unions, exhaustive `dispatch!`).
 - **Project-owned skills** ([skills/](skills/)) versioned inside this repo and hashed into `workflow_digest`. Dispatching an undeclared skill or seat is a Roc compile error.
-- **Parallel review waves (`dispatchWave`)** executing `reviewer-security`, `reviewer-spec`, and (above 300 added lines) `reviewer-structure` concurrently as separate fresh-context T3 Code threads.
-- **Live T3 Code `RuntimeAdapter`** ([adapters/t3code.py](adapters/t3code.py)) driving the local running T3 Code server via `t3 thread start --wait --json` against an isolated Task git worktree, while keeping `Loop.roc` harness-independent.
-- **Deterministic skill invocation and friction tracking** ([skill_tracker.py](skill_tracker.py)) combining dispatch-time declared skills, read-only extraction from `~/.t3/userdata/statev2.sqlite` (tokens, actual `SKILL.md` reads, ambient skill drift, non-zero command exits, failed tools), and workflow-level friction (gate failures, test-lock violations, review blockers, PR pushback) in a local SQLite ledger.
-- **Real GitHub integration with interactive Owner checkpoints** ([factory.py](factory.py)) for `gh issue view`, `git push`, `gh pr create/edit`, `gh pr view`, `gh pr merge` (host-side re-verified against live `head_sha` + `feedback_digest`), plus `--dry-run-github` for safe test runs.
+- **Parallel review waves (`dispatchWave`)** executing `reviewer-security`, `reviewer-spec`, and (above 300 added lines) `reviewer-structure` concurrently as separate fresh-context T3 Code threads, with fail-closed JSON verdict validation.
+- **Live T3 Code `RuntimeAdapter`** ([adapters/t3code.py](adapters/t3code.py)) driving the local running T3 Code server via `t3 thread start --wait --json` targeting the main registered T3 project with an isolated Task git worktree under `$XDG_STATE_HOME/factory-proto/<repo>/worktrees/`, while keeping `Loop.roc` harness-independent.
+- **Deterministic skill invocation and friction tracking** ([skill_tracker.py](skill_tracker.py)) combining dispatch-time declared skills, read-only extraction from `~/.t3/userdata/statev2.sqlite` (tokens, actual `SKILL.md` reads, ambient skill drift, non-zero command exits, failed tools), and workflow-level friction (gate failures, test-lock violations, review blockers, PR pushback) in `$XDG_STATE_HOME/factory-proto/<repo>/skill-telemetry.sqlite`.
+- **Real GitHub integration with interactive Owner checkpoints** ([factory.py](factory.py)) for `gh issue view`, `git push`, `gh pr create/edit`, `gh pr view`, `gh pr merge --match-head-commit` (host-side re-verified against full `head_sha` + `feedback_digest`), plus `--dry-run-github` (persisted in Task state so `resume` never accidentally performs live GitHub writes).
 
-This lives on branch `prototype/default-loop-roc`.
+## Prerequisites
+
+- `roc` (`0.1.0-RC2`) on `PATH` or via `ROC_BIN=/path/to/roc`
+- `zig` (`0.17.0`) and `strip` (`build_workflow` auto-provisions `platform/targets/x64musl/{rcrt1.o,libc.a}` via `zig cc` on fresh clones)
+- `python3` (3.11+ with `tomllib`)
+- `gh` authenticated for GitHub reads/writes, and a running local `t3` server for `--adapter t3code`
 
 ## Quick start: dogfood on this repo
 

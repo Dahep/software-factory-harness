@@ -38,6 +38,16 @@ const c = struct {
     extern "c" fn chdir(path: [*:0]const u8) c_int;
     extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]u8) c_int;
     extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
+    const PollFd = extern struct {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    };
+    extern "c" fn poll(fds: [*]PollFd, nfds: c_ulong, timeout: c_int) c_int;
+    const POLLIN: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0010;
+    const POLLERR: i16 = 0x0008;
+    extern "c" fn __errno_location() *c_int;
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024; // 1 MiB cap per #11/#13
@@ -408,34 +418,107 @@ fn factoryCmdRun(workdir: RocStr, cmd: RocStr) callconv(.c) TryStr {
     _ = c.close(out_pipe[1]);
     _ = c.close(err_pipe[1]);
 
-    const stdout_buf = readAllFd(out_pipe[0], MAX_FRAME_BYTES) orelse {
+    // Drain stdout and stderr concurrently with poll() to avoid 64 KiB pipe deadlocks.
+    var out_cap: usize = 4096;
+    var out_len: usize = 0;
+    var out_ptr: [*]u8 = @ptrCast(c.malloc(out_cap) orelse {
         _ = c.close(out_pipe[0]);
         _ = c.close(err_pipe[0]);
-        return TryStr.err("read_stdout_failed");
-    };
-    defer c.free(stdout_buf.ptr);
-    _ = c.close(out_pipe[0]);
+        var st: c_int = 0;
+        while (c.waitpid(pid, &st, 0) < 0 and c.__errno_location().* == c.EINTR) {}
+        return TryStr.err("oom");
+    });
+    defer c.free(out_ptr);
 
-    const stderr_buf = readAllFd(err_pipe[0], MAX_FRAME_BYTES) orelse {
+    var err_cap: usize = 4096;
+    var err_len: usize = 0;
+    var err_ptr: [*]u8 = @ptrCast(c.malloc(err_cap) orelse {
+        _ = c.close(out_pipe[0]);
         _ = c.close(err_pipe[0]);
-        return TryStr.err("read_stderr_failed");
-    };
-    defer c.free(stderr_buf.ptr);
+        var st: c_int = 0;
+        while (c.waitpid(pid, &st, 0) < 0 and c.__errno_location().* == c.EINTR) {}
+        return TryStr.err("oom");
+    });
+    defer c.free(err_ptr);
+
+    var out_open = true;
+    var err_open = true;
+    var chunk: [4096]u8 = undefined;
+    while (out_open or err_open) {
+        var pfds: [2]c.PollFd = .{
+            .{ .fd = if (out_open) out_pipe[0] else -1, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = if (err_open) err_pipe[0] else -1, .events = c.POLLIN, .revents = 0 },
+        };
+        const pr = c.poll(&pfds, 2, -1);
+        if (pr < 0) {
+            if (c.__errno_location().* == c.EINTR) continue;
+            break;
+        }
+        if (out_open and (pfds[0].revents & (c.POLLIN | c.POLLHUP | c.POLLERR)) != 0) {
+            const n = c.read(out_pipe[0], &chunk, chunk.len);
+            if (n <= 0) {
+                out_open = false;
+            } else {
+                const nu: usize = @intCast(n);
+                const avail = if (out_len < MAX_FRAME_BYTES) @min(nu, MAX_FRAME_BYTES - out_len) else 0;
+                if (avail > 0) {
+                    if (out_len + avail > out_cap) {
+                        var ncap = out_cap * 2;
+                        while (ncap < out_len + avail) ncap *= 2;
+                        if (c.realloc(out_ptr, ncap)) |p| {
+                            out_ptr = @ptrCast(p);
+                            out_cap = ncap;
+                        } else {
+                            out_open = false;
+                            continue;
+                        }
+                    }
+                    @memcpy(out_ptr[out_len .. out_len + avail], chunk[0..avail]);
+                    out_len += avail;
+                }
+            }
+        }
+        if (err_open and (pfds[1].revents & (c.POLLIN | c.POLLHUP | c.POLLERR)) != 0) {
+            const n = c.read(err_pipe[0], &chunk, chunk.len);
+            if (n <= 0) {
+                err_open = false;
+            } else {
+                const nu: usize = @intCast(n);
+                const avail = if (err_len < MAX_FRAME_BYTES) @min(nu, MAX_FRAME_BYTES - err_len) else 0;
+                if (avail > 0) {
+                    if (err_len + avail > err_cap) {
+                        var ncap = err_cap * 2;
+                        while (ncap < err_len + avail) ncap *= 2;
+                        if (c.realloc(err_ptr, ncap)) |p| {
+                            err_ptr = @ptrCast(p);
+                            err_cap = ncap;
+                        } else {
+                            err_open = false;
+                            continue;
+                        }
+                    }
+                    @memcpy(err_ptr[err_len .. err_len + avail], chunk[0..avail]);
+                    err_len += avail;
+                }
+            }
+        }
+    }
+    _ = c.close(out_pipe[0]);
     _ = c.close(err_pipe[0]);
 
     var status: c_int = 0;
-    _ = c.waitpid(pid, &status, 0);
+    while (c.waitpid(pid, &status, 0) < 0 and c.__errno_location().* == c.EINTR) {}
     const exit_code: i32 = if ((status & 0x7f) == 0) (status >> 8) & 0xff else 128 + (status & 0x7f);
 
     var header_buf: [64]u8 = undefined;
-    const header = std.fmt.bufPrint(&header_buf, "{d}|{d}|", .{ exit_code, stdout_buf.len }) catch return TryStr.err("fmt_failed");
+    const header = std.fmt.bufPrint(&header_buf, "{d}|{d}|", .{ exit_code, out_len }) catch return TryStr.err("fmt_failed");
 
-    const total = header.len + stdout_buf.len + stderr_buf.len;
+    const total = header.len + out_len + err_len;
     const combined: [*]u8 = @ptrCast(c.malloc(total) orelse return TryStr.err("oom"));
     defer c.free(combined);
     @memcpy(combined[0..header.len], header);
-    @memcpy(combined[header.len .. header.len + stdout_buf.len], stdout_buf);
-    @memcpy(combined[header.len + stdout_buf.len .. total], stderr_buf);
+    @memcpy(combined[header.len .. header.len + out_len], out_ptr[0..out_len]);
+    @memcpy(combined[header.len + out_len .. total], err_ptr[0..err_len]);
 
     return TryStr.ok(combined[0..total]);
 }

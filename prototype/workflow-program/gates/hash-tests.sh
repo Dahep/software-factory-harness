@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deterministic SHA-256 across all tracked/untracked test files in the worktree (Phase 3 test lock).
+# Deterministic SHA-256 across all tracked and untracked (non-ignored) test files in the worktree (Phase 3 test lock).
 python3 - <<'PY'
 import hashlib, subprocess
 from pathlib import Path
 
-files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+files = subprocess.check_output(
+    ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+    text=True,
+).splitlines()
 test_files = sorted(
-    f for f in files
+    f for f in set(files)
     if (
-        "/test" in f.lower()
-        or f.lower().startswith("test")
+        "/tests/" in f.lower()
+        or f.lower().startswith("tests/")
         or "_test." in f.lower()
         or ".test." in f.lower()
-        or "spec." in f.lower()
+        or f.lower().endswith("_test.py")
+        or Path(f).name.lower().startswith("test_")
     )
     and Path(f).is_file()
 )

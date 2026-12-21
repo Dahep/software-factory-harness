@@ -112,13 +112,14 @@ class FakeRuntimeAdapter(RuntimeAdapter):
 
         if entry == "reviewer-security":
             clean = (task.repo_dir / "review-clean.flag").exists()
-            summary = "PASS: no security or correctness defects" if clean else "SHOULD: validate nil input on parser"
+            verdict = "PASS" if clean else "SHOULD"
+            summary = f"VERDICT={verdict} | " + ("no security or correctness defects" if clean else "validate nil input on parser")
             art = task.artifacts_dir / (req_out or "review-security.json")
             art.write_text(
                 json.dumps(
                     {
                         "axis": "security_and_correctness",
-                        "verdict": "PASS" if clean else "SHOULD",
+                        "verdict": verdict,
                         "summary": summary,
                         "findings": [] if clean else [{"severity": "SHOULD", "file": "parser.py", "line": 12, "message": "validate nil input"}],
                     },
@@ -135,14 +136,14 @@ class FakeRuntimeAdapter(RuntimeAdapter):
                     {
                         "axis": "spec_and_coverage",
                         "verdict": "PASS",
-                        "summary": "PASS: matches spec; 1 minor NIT",
+                        "summary": "VERDICT=PASS | matches spec; 1 minor NIT",
                         "findings": [],
                     },
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            return self._ok(task, "PASS: matches spec; 1 minor NIT", str(art), "fake-reviewer-spec", t0, started_at)
+            return self._ok(task, "VERDICT=PASS | matches spec; 1 minor NIT", str(art), "fake-reviewer-spec", t0, started_at)
 
         if entry == "reviewer-structure":
             art = task.artifacts_dir / (req_out or "review-structure.json")
@@ -151,14 +152,14 @@ class FakeRuntimeAdapter(RuntimeAdapter):
                     {
                         "axis": "structure_and_maintainability",
                         "verdict": "PASS",
-                        "summary": "PASS: clean module boundaries",
+                        "summary": "VERDICT=PASS | clean module boundaries",
                         "findings": [],
                     },
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            return self._ok(task, "PASS: clean module boundaries", str(art), "fake-reviewer-structure", t0, started_at)
+            return self._ok(task, "VERDICT=PASS | clean module boundaries", str(art), "fake-reviewer-structure", t0, started_at)
 
         return AgentOutcome(
             status="refused",

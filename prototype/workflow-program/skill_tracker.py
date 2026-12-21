@@ -188,6 +188,8 @@ def extract_t3_thread_telemetry(
             if cnt > 1:
                 result["reread_skills"].append(sk_name)
                 result["friction"].append(("skill_reread", f"{sk_name} read {cnt} times in one thread", 0))
+    except sqlite3.Error:
+        return result
     finally:
         con.close()
 
@@ -422,14 +424,18 @@ class SkillTracker:
                 SELECT
                     i.skill,
                     i.skill_digest,
-                    COUNT(DISTINCT i.id) AS invocations,
-                    COUNT(f.ordinal) AS friction_events,
+                    COUNT(i.id) AS invocations,
+                    COALESCE(SUM(fc.cnt), 0) AS friction_events,
                     SUM(CASE WHEN i.fix_commit != '' THEN 1 ELSE 0 END) AS resolved,
                     ROUND(AVG(i.duration_ms), 1) AS avg_ms,
                     SUM(i.input_tokens) AS input_tokens,
                     SUM(i.output_tokens) AS output_tokens
                 FROM skill_invocations i
-                LEFT JOIN skill_friction f ON f.invocation_id = i.id
+                LEFT JOIN (
+                    SELECT invocation_id, COUNT(*) AS cnt
+                    FROM skill_friction
+                    GROUP BY invocation_id
+                ) fc ON fc.invocation_id = i.id
                 GROUP BY i.skill, i.skill_digest
                 ORDER BY invocations DESC, i.skill ASC
                 """

@@ -152,29 +152,62 @@ class T3CodeRuntimeAdapter(RuntimeAdapter):
                 return [f.result() for f in futures]
         return super().dispatch_wave(tasks)
 
-    def _extract_summary_from_artifact(self, task: AgentTask, fallback_reply: str) -> tuple[str, str]:
+    def _extract_summary_from_artifact(self, task: AgentTask, fallback_reply: str) -> tuple[str, str, str]:
+        """Validate required output artifact (fail-closed for JSON contracts). Returns (status, summary, artifact_path)."""
         req_out = task.required_output.strip()
         if not req_out or req_out == "diff":
             one_line = " ".join(fallback_reply.strip().splitlines())[:400]
-            return one_line or "completed", ""
+            return "completed", one_line or "completed", ""
+
         art_path = task.artifacts_dir / req_out
         if not art_path.is_file():
+            if req_out.endswith(".json"):
+                return "incomplete", f"missing_required_artifact:{req_out}", ""
             one_line = " ".join(fallback_reply.strip().splitlines())[:400]
-            return one_line or f"completed (artifact {req_out} not found)", ""
+            return "completed", one_line or f"completed (artifact {req_out} not found)", ""
+
         text = art_path.read_text(encoding="utf-8", errors="replace").strip()
         if art_path.suffix == ".json":
             try:
                 parsed = json.loads(text)
-                verdict = str(parsed.get("verdict", "")).strip()
+            except json.JSONDecodeError as exc:
+                return "incomplete", f"malformed_json_artifact:{req_out}:{exc.msg}", str(art_path)
+            if not isinstance(parsed, dict):
+                return "incomplete", f"invalid_json_object:{req_out}", str(art_path)
+
+            if req_out == "triage-decision.json":
+                criteria = parsed.get("acceptance_criteria")
+                if not isinstance(criteria, list) or not [c for c in criteria if isinstance(c, str) and c.strip()]:
+                    return "incomplete", "triage_missing_nonempty_acceptance_criteria", str(art_path)
+                summary = str(parsed.get("summary", "triage complete")).strip()[:400]
+                return "completed", summary, str(art_path)
+
+            if req_out.startswith("review-"):
+                raw_verdict = str(parsed.get("verdict", "")).strip().upper()
+                findings = parsed.get("findings", [])
+                if not isinstance(findings, list):
+                    return "incomplete", f"invalid_review_findings:{req_out}", str(art_path)
+                severities = {
+                    str(f.get("severity", "")).strip().upper()
+                    for f in findings
+                    if isinstance(f, dict)
+                }
+                if raw_verdict == "BLOCKER" or "BLOCKER" in severities:
+                    eff = "BLOCKER"
+                elif raw_verdict == "SHOULD" or "SHOULD" in severities:
+                    eff = "SHOULD"
+                elif raw_verdict in ("PASS", "NIT", ""):
+                    eff = "PASS"
+                else:
+                    return "incomplete", f"unknown_review_verdict:{raw_verdict}", str(art_path)
                 summary = str(parsed.get("summary", "")).strip()
-                if verdict and verdict not in summary:
-                    summary = f"{verdict}: {summary}" if summary else verdict
-                if summary:
-                    return summary[:400], str(art_path)
-            except json.JSONDecodeError:
-                pass
+                return "completed", f"VERDICT={eff} | {summary}"[:400], str(art_path)
+
+            summary = str(parsed.get("summary", "completed")).strip()[:400]
+            return "completed", summary, str(art_path)
+
         first = " ".join(text.splitlines())[:400]
-        return first or "completed", str(art_path)
+        return "completed", first or "completed", str(art_path)
 
     def dispatch(self, task: AgentTask) -> AgentOutcome:
         t0 = time.perf_counter()
@@ -247,6 +280,9 @@ class T3CodeRuntimeAdapter(RuntimeAdapter):
                 )
             except subprocess.TimeoutExpired:
                 last_err = f"t3_timeout_{self.timeout_s}s"
+                # Never launch a second mutating agent on the same worktree while the timed-out thread may still run.
+                if cand.get("role") == "implementation":
+                    break
                 continue
             except OSError as exc:
                 last_err = f"t3_exec_error:{exc}"
@@ -273,9 +309,9 @@ class T3CodeRuntimeAdapter(RuntimeAdapter):
             reply = str(parsed.get("reply") or parsed.get("text") or stdout)
 
             if proc.returncode == 0:
-                summary, art_path = self._extract_summary_from_artifact(task, reply)
+                status, summary, art_path = self._extract_summary_from_artifact(task, reply)
                 return AgentOutcome(
-                    status="completed",
+                    status=status,
                     summary=summary,
                     artifact_path=art_path,
                     transcript_ref=link or (f"t3://thread/{thread_id}" if thread_id else "t3://unknown"),

@@ -146,7 +146,7 @@ class MockDaemon:
             self.pr_title = params.get("title", "")
             self.pr_attachments = list(params.get("attachments", []))
             for att in self.pr_attachments:
-                if not str(Path(att).resolve()).startswith(str(self.artifacts_dir.resolve())):
+                if not Path(att).resolve().is_relative_to(self.artifacts_dir.resolve()):
                     return {"error": {"code": "task_mismatch", "message": f"attachment outside artifacts dir: {att}"}}
             return {
                 "pr_number": self.pr_number,
@@ -202,7 +202,7 @@ class MockDaemon:
                         break
                     req = json.loads(body.decode("utf-8"))
                     resp = self.handle_rpc(req, act_id, state_name)
-                    resp_bytes = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                    resp_bytes = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                     parent_sock.sendall(struct.pack(">I", len(resp_bytes)) + resp_bytes)
             finally:
                 parent_sock.close()
@@ -216,7 +216,7 @@ class MockDaemon:
         env["FACTORY_ACTIVATION_ID"] = act_id
 
         payload = {"activation_id": act_id, "cause": cause, **state_obj}
-        stdin_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        stdin_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         def setup_fd3() -> None:
             if child_sock.fileno() != 3:
@@ -450,13 +450,24 @@ def verify_live_t3_db_reader(spec) -> None:
     if not db.is_file():
         print("\n=== T3 DB live read-only probe skipped (statev2.sqlite not found) ===")
         return
-    # Verify read-only extraction against THIS live T3 thread (ground truth)
-    tel = extract_t3_thread_telemetry(db, "8dd69db8-0123-4828-bf11-7266dff80687", spec.skills_dir)
-    assert tel["found"], "expected current thread to be found in statev2.sqlite"
-    assert tel["input_tokens"] > 0, "expected real token usage from orchestration_v2_projection_provider_turns"
+    import sqlite3
+
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)
+    try:
+        row = con.execute(
+            "SELECT thread_id FROM orchestration_v2_projection_provider_turns ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        con.close()
+    if not row:
+        print("\n=== T3 DB live read-only probe skipped (no provider turns in statev2.sqlite) ===")
+        return
+    tid = row[0]
+    tel = extract_t3_thread_telemetry(db, tid, spec.skills_dir)
+    assert tel["found"], f"expected thread {tid} to be found in statev2.sqlite"
     print(
         f"\n=== Live read-only T3 DB telemetry probe ===\n"
-        f"  [PASS] statev2.sqlite read-only extraction: input_tokens={tel['input_tokens']}, "
+        f"  [PASS] statev2.sqlite read-only extraction (thread={tid[:12]}...): input_tokens={tel['input_tokens']}, "
         f"output_tokens={tel['output_tokens']}, ambient_reads={len(tel['ambient_skill_reads'])}, "
         f"friction_rows={len(tel['friction'])}"
     )

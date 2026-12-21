@@ -75,11 +75,16 @@ Mediated :: [].{
 		encoded = Str.join_with(List.map(reqs, encode_agent_request), ",")
 		params = "{\"requests\":[${encoded}]}"
 		resp = call_rpc!("dispatchWave", params)?
-		count = match U64.from_str(extract_field(resp, "count")) {
-			Ok(n) => n
-			Err(_) => 0
+		match U64.from_str(extract_field(resp, "count")) {
+			Ok(count) =>
+				if count == 0 {
+					Err(ProviderFailed("empty_wave_response"))
+				} else {
+					Ok(collect_wave_receipts(resp, 0, count, []))
+				}
+			Err(_) =>
+				Err(ProviderFailed("invalid_wave_count"))
 		}
-		Ok(collect_wave_receipts(resp, 0, count, []))
 	}
 
 	# 2. push (AtLeastOncePerRetry)
@@ -264,9 +269,31 @@ take_json_string = |s| {
 
 unescape_json_str : Str -> Str
 unescape_json_str = |s| {
-	s1 = Str.replace_each(s, "\\n", "\n")
-	s2 = Str.replace_each(s1, "\\r", "\r")
-	s3 = Str.replace_each(s2, "\\t", "\t")
-	s4 = Str.replace_each(s3, "\\\"", "\"")
-	Str.replace_each(s4, "\\\\", "\\")
+	bytes = Str.to_utf8(s)
+	go = |idx, acc|
+		match List.get(bytes, idx) {
+			Err(_) => acc
+			Ok(b) =>
+				if b == 92 {
+					match List.get(bytes, idx + 1) {
+						Err(_) => List.append(acc, b)
+						Ok(next) =>
+							match next {
+								110 => go(idx + 2, List.append(acc, 10))
+								114 => go(idx + 2, List.append(acc, 13))
+								116 => go(idx + 2, List.append(acc, 9))
+								34 => go(idx + 2, List.append(acc, 34))
+								92 => go(idx + 2, List.append(acc, 92))
+								47 => go(idx + 2, List.append(acc, 47))
+								_ => go(idx + 2, List.append(acc, next))
+							}
+					}
+				} else {
+					go(idx + 1, List.append(acc, b))
+				}
+		}
+	match Str.from_utf8(go(0, [])) {
+		Ok(v) => v
+		Err(_) => s
+	}
 }

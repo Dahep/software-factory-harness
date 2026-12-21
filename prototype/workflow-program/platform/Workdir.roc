@@ -41,12 +41,13 @@ Workdir :: {
 			Ok(raw) => parse_cmd_output(raw)
 		}
 
-	## Run a repo-local gate script (`./<name>`) if executable in the worktree,
-	## otherwise fall back to the daemon-supplied default gate under FACTORY_GATES_DIR.
+	## Run a daemon-owned gate script under FACTORY_GATES_DIR inside the worktree.
+	## Never prefers `./<script_name>` from the agent-writable worktree when FACTORY_GATES_DIR is set,
+	## preventing an implementing agent from replacing gates or secret scans.
 	run_gate! : Workdir, Str => Try(CmdOutput, [CmdFailed(Str)])
 	run_gate! = |wd, script_name| {
 		cmd = if wd.gates_dir != "" {
-			"if [ -x \"./${script_name}\" ]; then \"./${script_name}\"; else \"${wd.gates_dir}/${script_name}\"; fi"
+			"\"${wd.gates_dir}/${script_name}\""
 		} else {
 			"\"./${script_name}\""
 		}

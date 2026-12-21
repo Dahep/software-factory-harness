@@ -17,11 +17,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -37,14 +39,6 @@ WORKFLOW = ROOT / "workflow"
 GATES = ROOT / "gates"
 BIN = WORKFLOW / "default-loop.bin"
 STRIPPED = WORKFLOW / "default-loop.stripped"
-STATE_ROOT = ROOT / ".factory-proto"
-
-DEFAULT_ROC = Path(
-    "/home/dherrmann/.t3/userdata/providers/antigravity/"
-    "ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/"
-    "antigravity-acp/brain/59ec8a61-97cb-4a0d-818a-c5d19b142373/"
-    "scratch/lang-spike/tools/roc/roc-linux_x86_64-0.1.0-RC2/roc"
-)
 
 
 def _iso_now() -> str:
@@ -58,12 +52,21 @@ def find_roc() -> str:
     which = shutil.which("roc")
     if which:
         return which
-    if DEFAULT_ROC.exists():
-        return str(DEFAULT_ROC)
-    sys.exit("roc 0.1.0-RC2 binary not found; set ROC_BIN=/path/to/roc")
+    sys.exit(
+        "roc 0.1.0-RC2 binary not found on PATH; install roc 0.1.0-RC2 or set ROC_BIN=/path/to/roc"
+    )
 
 
 def repo_root_from(cwd: Path) -> Path:
+    """Resolve the main git repository root (works from both main checkouts and linked worktrees)."""
+    common_dir = subprocess.check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=str(cwd),
+        text=True,
+    ).strip()
+    common_path = Path(common_dir)
+    if common_path.name == ".git":
+        return common_path.parent
     out = subprocess.check_output(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=str(cwd),
@@ -72,11 +75,50 @@ def repo_root_from(cwd: Path) -> Path:
     return Path(out)
 
 
+def state_root_for(repo_root: Path) -> Path:
+    base = Path(
+        os.environ.get("FACTORY_STATE_DIR")
+        or (Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "factory-proto")
+    )
+    return base / repo_root.name
+
+
+def _ensure_musl_crt(target_dir: Path) -> None:
+    """Auto-provision x86_64-linux-musl rcrt1.o and libc.a via `zig cc` on fresh clones."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    rcrt1 = target_dir / "rcrt1.o"
+    libc = target_dir / "libc.a"
+    if rcrt1.is_file() and libc.is_file():
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        c_src = Path(tmp) / "stub.c"
+        c_out = Path(tmp) / "stub"
+        c_src.write_text("int main(void){return 0;}\n", encoding="utf-8")
+        out = subprocess.check_output(
+            ["zig", "cc", "-target", "x86_64-linux-musl", "-static", "-pie", "-v", str(c_src), "-o", str(c_out)],
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        found_rcrt1 = None
+        found_libc = None
+        for tok in out.split():
+            if tok.endswith("rcrt1.o") and Path(tok).is_file():
+                found_rcrt1 = Path(tok)
+            elif tok.endswith("libc.a") and Path(tok).is_file():
+                found_libc = Path(tok)
+        if not found_rcrt1 or not found_libc:
+            raise RuntimeError("Could not locate musl rcrt1.o and libc.a from `zig cc -v` output")
+        shutil.copy2(found_rcrt1, rcrt1)
+        shutil.copy2(found_libc, libc)
+
+
 def build_workflow(roc: str | None = None, force: bool = False) -> dict:
     roc_bin = roc or find_roc()
     spec = generate(WORKFLOW, check_only=False)
 
-    libhost = PLAT / "targets/x64musl/libhost.a"
+    musl_dir = PLAT / "targets/x64musl"
+    _ensure_musl_crt(musl_dir)
+    libhost = musl_dir / "libhost.a"
     zig_inputs = [PLAT / "host.zig"]
     zig_needed = force or not libhost.exists() or any(p.stat().st_mtime > libhost.stat().st_mtime for p in zig_inputs)
     zig_ms = 0.0
@@ -203,7 +245,7 @@ class FactoryDaemon:
     def _git_head_sha(self) -> str:
         try:
             return subprocess.check_output(
-                ["git", "rev-parse", "--short=12", "HEAD"],
+                ["git", "rev-parse", "HEAD"],
                 cwd=str(self.worktree_dir),
                 text=True,
             ).strip()
@@ -361,7 +403,7 @@ class FactoryDaemon:
             draft = bool(params.get("draft", False))
             attachments = list(params.get("attachments", []))
             for att in attachments:
-                if not str(Path(att).resolve()).startswith(str(self.artifacts_dir.resolve())):
+                if not Path(att).resolve().is_relative_to(self.artifacts_dir.resolve()):
                     return {"error": {"code": "task_mismatch", "message": f"attachment outside artifacts dir: {att}"}}
             head_sha = self._git_head_sha()
             self.task["pr_draft"] = draft
@@ -426,7 +468,9 @@ class FactoryDaemon:
                     return {"error": {"code": "provider_failed", "message": proc.stderr.strip()[:240]}}
                 # Flip draft status if requested
                 ready_cmd = ["gh", "pr", "ready", existing] + (["--undo"] if draft else [])
-                subprocess.run(ready_cmd, cwd=str(self.worktree_dir), capture_output=True, text=True)
+                ready_proc = subprocess.run(ready_cmd, cwd=str(self.worktree_dir), capture_output=True, text=True)
+                if ready_proc.returncode != 0:
+                    return {"error": {"code": "provider_failed", "message": f"gh pr ready failed: {ready_proc.stderr.strip()[:200]}"}}
                 print(f"    -> updated PR #{existing} (draft={draft}): {self.task.get('pr_url', '')}")
                 return {"pr_number": existing, "pr_url": self.task.get("pr_url", ""), "head_sha": head_sha}
 
@@ -484,7 +528,7 @@ class FactoryDaemon:
             new_fb = feedback_entries[-1][:240] if (feedback_entries and since and since != fb_digest) else ""
             return {
                 "state": str(info.get("state", "OPEN")).lower(),
-                "head_sha": str(info.get("headRefOid", head_sha))[:12],
+                "head_sha": str(info.get("headRefOid", head_sha)),
                 "base_sha": str(info.get("baseRefName", self.base_ref)),
                 "checks_green": "true" if checks_green else "false",
                 "has_conflicts": "true" if has_conflicts else "false",
@@ -511,7 +555,7 @@ class FactoryDaemon:
                 print(f"    -> [dry-run-github] squash merge PR #{self.task.get('pr_number')} at {live_sha}")
                 return {"merged_sha": f"squash-{live_sha}"}
             proc = subprocess.run(
-                ["gh", "pr", "merge", self.task["pr_number"], "--squash"],
+                ["gh", "pr", "merge", self.task["pr_number"], "--squash", "--match-head-commit", live_sha],
                 cwd=str(self.worktree_dir),
                 capture_output=True,
                 text=True,
@@ -526,12 +570,14 @@ class FactoryDaemon:
                 print(f"    -> [dry-run-github] trackerTransition issue #{self.task['issue']} -> {target_state}")
                 return {"applied": target_state}
             if target_state == "closed":
-                subprocess.run(
+                proc = subprocess.run(
                     ["gh", "issue", "close", str(self.task["issue"])],
                     cwd=str(self.worktree_dir),
                     capture_output=True,
                     text=True,
                 )
+                if proc.returncode != 0:
+                    return {"error": {"code": "provider_failed", "message": proc.stderr.strip()[:240]}}
             return {"applied": target_state}
 
         if method == "trackerComment":
@@ -603,10 +649,13 @@ class FactoryDaemon:
                     body = recv_exact(parent_sock, length)
                     if not body:
                         break
-                    req = json.loads(body.decode("utf-8"))
-                    rpc_trace.append(req.get("method", "?"))
-                    resp = self.handle_rpc(req, act_id, state_name, call_counts)
-                    resp_bytes = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+                    try:
+                        req = json.loads(body.decode("utf-8"))
+                        rpc_trace.append(req.get("method", "?"))
+                        resp = self.handle_rpc(req, act_id, state_name, call_counts)
+                    except Exception as exc:
+                        resp = {"error": {"code": "provider_failed", "message": f"rpc_server_error:{exc}"}}
+                    resp_bytes = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                     parent_sock.sendall(struct.pack(">I", len(resp_bytes)) + resp_bytes)
             finally:
                 parent_sock.close()
@@ -624,7 +673,7 @@ class FactoryDaemon:
             env["FACTORY_SKIP_FETCH"] = "1"
 
         payload = {"activation_id": act_id, "cause": cause, **state_obj}
-        stdin_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        stdin_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         def setup_fd3() -> None:
             if child_sock.fileno() != 3:
@@ -684,7 +733,8 @@ class FactoryDaemon:
 
 
 def _resolve_base_ref(repo_root: Path, base_ref: str) -> str:
-    for cand in (base_ref, f"origin/{base_ref}", "HEAD"):
+    # Prefer origin/<base> so worktrees and three-dot diffs never lag behind a stale local branch.
+    for cand in (f"origin/{base_ref}", base_ref, "HEAD"):
         chk = subprocess.run(
             ["git", "rev-parse", "--verify", cand],
             cwd=str(repo_root),
@@ -695,9 +745,9 @@ def _resolve_base_ref(repo_root: Path, base_ref: str) -> str:
     return base_ref
 
 
-def _ensure_worktree(repo_root: Path, issue_num: str, base_ref: str) -> tuple[Path, str, str]:
+def _ensure_worktree(state_root: Path, repo_root: Path, issue_num: str, base_ref: str) -> tuple[Path, str, str]:
     branch = f"factory/issue-{issue_num}"
-    wt_dir = STATE_ROOT / "worktrees" / f"issue-{issue_num}"
+    wt_dir = state_root / "worktrees" / f"issue-{issue_num}"
     resolved_base = _resolve_base_ref(repo_root, base_ref)
     if wt_dir.exists():
         return wt_dir, branch, resolved_base
@@ -865,35 +915,45 @@ def _run_loop(daemon: FactoryDaemon) -> None:
 
 
 def cmd_run_or_resume(args: argparse.Namespace, is_resume: bool) -> None:
+    issue_num = str(args.issue).strip()
+    if not re.fullmatch(r"\d+", issue_num):
+        sys.exit(f"Invalid --issue value {issue_num!r}: expected a positive integer")
+
     repo_root = repo_root_from(Path.cwd())
+    state_root = state_root_for(repo_root)
     build_info = build_workflow()
     spec = load_and_validate(WORKFLOW / "workflow.toml", WORKFLOW / "roster.toml")
-    print(
-        f"[factory] workflow={spec.workflow_id} digest={build_info['workflow_digest']} "
-        f"adapter={args.adapter} dry_run_github={args.dry_run_github}"
-    )
 
-    issue_num = str(args.issue)
-    task_state_path = STATE_ROOT / "tasks" / f"issue-{issue_num}.json"
-    artifacts_dir = STATE_ROOT / "artifacts" / f"issue-{issue_num}"
+    task_state_path = state_root / "tasks" / f"issue-{issue_num}.json"
+    artifacts_dir = state_root / "artifacts" / f"issue-{issue_num}"
     artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    dry_run_github = bool(args.dry_run_github)
 
     if is_resume:
         if not task_state_path.is_file():
             sys.exit(f"No saved Task found for issue #{issue_num} at {task_state_path}")
         task_data = json.loads(task_state_path.read_text(encoding="utf-8"))
+        saved_dry = bool(task_data.get("dry_run_github", False))
+        if saved_dry and not dry_run_github:
+            print("[factory] Preserving dry_run_github=True from saved Task (pass `run --reset` to switch to live GitHub).")
+            dry_run_github = True
         wt_dir = Path(task_data["worktree"])
         base_ref = task_data.get("base_ref", args.base)
     else:
         if task_state_path.is_file() and not args.reset:
             print(f"[factory] Existing Task found for issue #{issue_num}; resuming (pass --reset to start fresh).")
             task_data = json.loads(task_state_path.read_text(encoding="utf-8"))
+            saved_dry = bool(task_data.get("dry_run_github", False))
+            if saved_dry and not dry_run_github:
+                print("[factory] Preserving dry_run_github=True from saved Task (pass --reset to switch to live GitHub).")
+                dry_run_github = True
             wt_dir = Path(task_data["worktree"])
             base_ref = task_data.get("base_ref", args.base)
         else:
             issue_info = _fetch_issue(repo_root, issue_num)
             (artifacts_dir / "issue.json").write_text(json.dumps(issue_info, indent=2), encoding="utf-8")
-            wt_dir, branch, resolved_base = _ensure_worktree(repo_root, issue_num, args.base)
+            wt_dir, branch, resolved_base = _ensure_worktree(state_root, repo_root, issue_num, args.base)
             base_ref = args.base
             task_data = {
                 "task_id": f"issue-{issue_num}",
@@ -903,6 +963,7 @@ def cmd_run_or_resume(args: argparse.Namespace, is_resume: bool) -> None:
                 "branch": branch,
                 "base_ref": base_ref,
                 "resolved_base_ref": resolved_base,
+                "dry_run_github": dry_run_github,
                 "worktree": str(wt_dir),
                 "artifacts_dir": str(artifacts_dir),
                 "workflow_digest": spec.workflow_digest,
@@ -915,12 +976,15 @@ def cmd_run_or_resume(args: argparse.Namespace, is_resume: bool) -> None:
             print(f"[factory] Worktree: {wt_dir} (branch {branch})")
             print(f"[factory] Artifacts: {artifacts_dir}")
 
-    # T3 Code registers the repo root as the project; pass repo_root so `t3 thread start` resolves cleanly,
-    # while the prompt strictly scopes work to `wt_dir` and `artifacts_dir`.
+    print(
+        f"[factory] workflow={spec.workflow_id} digest={build_info['workflow_digest']} "
+        f"adapter={args.adapter} dry_run_github={dry_run_github}"
+    )
+
     project_target = str(repo_root)
     adapter = _make_adapter(args.adapter, project_target=project_target)
     tracker = SkillTracker(
-        db_path=STATE_ROOT / "skill-telemetry.sqlite",
+        db_path=state_root / "skill-telemetry.sqlite",
         t3_db_path=default_t3_db_path(),
         project_skills_dir=spec.skills_dir,
     )
@@ -933,7 +997,7 @@ def cmd_run_or_resume(args: argparse.Namespace, is_resume: bool) -> None:
         adapter=adapter,
         tracker=tracker,
         task_data=task_data,
-        dry_run_github=args.dry_run_github,
+        dry_run_github=dry_run_github,
         base_ref=base_ref,
     )
     daemon.save_task()
@@ -941,7 +1005,8 @@ def cmd_run_or_resume(args: argparse.Namespace, is_resume: bool) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    tasks_dir = STATE_ROOT / "tasks"
+    state_root = state_root_for(repo_root_from(Path.cwd()))
+    tasks_dir = state_root / "tasks"
     if not tasks_dir.exists():
         print("No prototype Tasks recorded yet.")
         return
@@ -954,6 +1019,7 @@ def cmd_status(args: argparse.Namespace) -> None:
         st = d.get("current_state", {})
         print(
             f"Task {d['task_id']} | state={st.get('state')} | branch={d.get('branch')} | "
+            f"dry_run_gh={d.get('dry_run_github', False)} | "
             f"activations={len(d.get('activations', []))} | pr={d.get('pr_url') or '-'}"
         )
         if args.issue:
@@ -965,7 +1031,8 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_skills(args: argparse.Namespace) -> None:
-    db_path = args.db or (STATE_ROOT / "skill-telemetry.sqlite")
+    state_root = state_root_for(repo_root_from(Path.cwd()))
+    db_path = args.db or (state_root / "skill-telemetry.sqlite")
     if args.skills_cmd == "audit-t3":
         rep = audit_t3_database(default_t3_db_path(), since_iso=args.since)
         print(json.dumps(rep, indent=2))
